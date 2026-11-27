@@ -7,13 +7,18 @@ import re
 from fractions import Fraction
 
 from . import media, source_prefetch, workflow, resource_locks
+from .dialogue_subtitles import normalize_language
 from .util import json_sha256, read_json, write_json_atomic
 
-def _video(drama, episode):
+def _video(drama, episode, *, language='en'):
     try:
-        return media.resolve_episode_video(workflow.ROOT / 'projects' / drama, episode)
+        return media.resolve_source_video(workflow.ROOT / 'projects' / drama, episode, language=language)
     except (OSError, ValueError, RuntimeError):
         raise ValueError('本集正片尚未就绪，请先准备正片，等待帧索引准备完成') from None
+
+
+def _resolve_video(drama, episode, language='en'):
+    return _video(drama, episode) if language == 'en' else _video(drama, episode, language=language)
 
 
 def _fingerprint(video):
@@ -27,10 +32,11 @@ def _public(doc):
 
 def prepare(path, draft, episode):
     source_prefetch.ensure_editable(path)
-    drama, episodes, _ = source_prefetch.snapshot(draft)
+    drama, episodes, manifest = source_prefetch.snapshot(draft)
+    language = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
     if episode not in episodes:
         raise ValueError('请选择当前草稿中有效片段的集数')
-    video = _video(drama, episode)
+    video = _resolve_video(drama, episode, language)
     signature = _fingerprint(video)
     key = json_sha256({'version': 1, 'drama': drama, 'episode': episode, 'signature': signature})
     target = path / 'source-picker' / key / 'index.json'
@@ -82,6 +88,8 @@ def prepare(path, draft, episode):
                            'times_ms': times, 'duration_ms': duration, 'pts': pts,
                            'keyframes': [i for i, f in enumerate(frames) if f['key_frame']],
                            'time_base': str(clock), 'origin': str(origin)}
+                    if language != 'en':
+                        doc['subtitle_language'] = language
                     if _fingerprint(video) != signature:
                         raise ValueError('source changed')
                     write_json_atomic(target, doc)
@@ -104,7 +112,8 @@ def _load(path, key):
     if not target.is_file():
         raise ValueError('帧索引已失效，请重新准备正片')
     doc = read_json(target)
-    video = _video(doc['drama'], doc['episode'])
+    language = normalize_language(doc.get('subtitle_language'))
+    video = _resolve_video(doc['drama'], doc['episode'], language)
     if _fingerprint(video) != doc['signature']:
         raise ValueError('正片已变化，请重新准备帧索引')
     return doc, video, target.parent
@@ -113,6 +122,10 @@ def _load(path, key):
 def copy_frame_indexes(source, target, draft):
     """Copy only current, referenced frame indexes; never probe under clone locks."""
     drama = str(draft.get('drama_id', '')).strip().strip('#')
+    try:
+        language = normalize_language(draft.get('subtitle_language'))
+    except ValueError:
+        language = 'en'
     episodes = set()
     for row in draft.get('rows', []):
         for clip in row.get('clips') or []:
@@ -123,7 +136,7 @@ def copy_frame_indexes(source, target, draft):
                 episodes.add('EP' + str(int(episode)))
     for episode in sorted(episodes):
         try:
-            signature = _fingerprint(_video(drama, episode))
+            signature = _fingerprint(_resolve_video(drama, episode, language))
             key = json_sha256({'version': 1, 'drama': drama, 'episode': episode, 'signature': signature})
             directory = source / 'source-picker' / key
             index = directory / 'index.json'
@@ -134,7 +147,7 @@ def copy_frame_indexes(source, target, draft):
                 continue
             # Recheck immediately before atomic publication. Later validation
             # checks again, including when the source is replaced after copying.
-            if _fingerprint(_video(drama, episode)) != signature:
+            if _fingerprint(_resolve_video(drama, episode, language)) != signature:
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             continue  # Missing/stale cache is reported by normal draft validation.
@@ -169,7 +182,7 @@ def _reject_frame(episode, side, numbers, ordinal, count, times):
     raise ClipValidationError(f'{episode} {label}时间 {clock} 超出这一秒的帧数，请填 0 到 {count - 1}', fields=[side + '_f'])
 
 
-def resolve_frame_clips(row, drama, path):
+def resolve_frame_clips(row, drama, path, *, language='en'):
     """Compile explicit frame drafts from a current index; never probe under save locks.
 
     Frame numbers are zero-based within the actual source presentation second.
@@ -177,6 +190,7 @@ def resolve_frame_clips(row, drama, path):
     """
     from copy import deepcopy
     from .intake import _clip_fields, compile_clips, _segment_fields, _clip_idle
+    lang = normalize_language(language)
     result = deepcopy(row)
     indexes = {}
     for clip_index, clip in enumerate(result['clips']):
@@ -198,13 +212,13 @@ def resolve_frame_clips(row, drama, path):
             if episode not in indexes:
                 if path is None:
                     raise ValueError(f'{episode} 原片帧索引尚未就绪，请稍后再试')
-                source = _video(drama, episode)
+                source = _resolve_video(drama, episode, lang)
                 signature = _fingerprint(source)
                 key = json_sha256({'version': 1, 'drama': drama, 'episode': episode, 'signature': signature})
                 target = path / 'source-picker' / key / 'index.json'
                 if not target.is_file():
                     from .source_prefetch import episode_readiness_message
-                    raise ValueError(episode_readiness_message(path, drama, episode))
+                    raise ValueError(episode_readiness_message(path, drama, episode, language=lang))
                 indexes[episode] = _load(path, key)[0]
             doc = indexes[episode]
             chosen = []

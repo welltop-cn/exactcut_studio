@@ -11,8 +11,9 @@ from typing import Any
 from . import result_store
 from . import diagnostics as diag
 from .compiler import compile_workbook
+from .dialogue_subtitles import dialogue_style_identity, normalize_language, uses_clean_source
 from .errors import ExactCutError
-from .media import resolve_episode_video, validate_manifest_sources, resolve_full_episodes
+from .media import resolve_episode_subtitle, resolve_episode_video, resolve_source_video, validate_manifest_sources, resolve_full_episodes
 from .models import BatchManifest
 from .publish import publish_to_queue, wait_until_ready
 from .qc import inspect_output
@@ -33,21 +34,29 @@ def compile_batch(project_dir: Path, workbook: Path, config: dict[str, Any]) -> 
     return manifest, manifest_path
 
 
+def _cached_sha256(path: Path, source_cache: dict | None) -> str:
+    stat = path.stat()
+    identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    cached = source_cache.get(str(path)) if source_cache is not None else None
+    if cached and cached['identity'] == identity:
+        return cached['sha256']
+    digest = file_sha256(path)
+    if source_cache is not None:
+        source_cache[str(path)] = {'identity': identity, 'sha256': digest}
+    return digest
+
+
 def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any], source_cache: dict | None = None) -> str:
+    language = normalize_language(getattr(request, 'subtitle_language', 'en'))
+    clean = uses_clean_source(language)
     sources = []
     for item in request.timeline:
         if item.type == "episode":
-            source = resolve_episode_video(project_dir, str(item.episode))
-            stat = source.stat()
-            identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            cached = source_cache.get(str(source)) if source_cache is not None else None
-            if cached and cached['identity'] == identity:
-                digest = cached['sha256']
-            else:
-                digest = file_sha256(source)
-                if source_cache is not None:
-                    source_cache[str(source)] = {'identity': identity, 'sha256': digest}
-            sources.append({"path": str(source), "sha256": digest})
+            source = resolve_source_video(project_dir, str(item.episode), language=language) if clean else resolve_episode_video(project_dir, str(item.episode))
+            sources.append({"path": str(source), "sha256": _cached_sha256(source, source_cache)})
+            if clean:
+                subtitle = resolve_episode_subtitle(project_dir, str(item.episode), language=language)
+                sources.append({"path": str(subtitle), "sha256": _cached_sha256(subtitle, source_cache)})
     ending = getattr(request, 'ending', None)
     if ending is not None and ending.mode == 'image':
         from .ending import image_file
@@ -64,6 +73,8 @@ def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any]
     if brand and (brand.get('title_enabled') or brand.get('logo_enabled')):
         identity['brand_overlay'] = brand
         identity['brand_layer_version'] = 2
+    if clean:
+        identity['dialogue_layer'] = dialogue_style_identity(language)
     return json_sha256(identity)
 
 

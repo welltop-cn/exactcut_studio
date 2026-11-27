@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from .errors import ValidationError
-from .fonts import font_path, load_font
+from .fonts import font_for_text, font_path, load_font
 
 LOGOS = {'reelai': 'Reel.AI', 'loreker': 'Loreker'}
 ASSETS = Path(__file__).parent / 'assets' / 'brand'
@@ -122,21 +122,25 @@ def _wrap_paragraph(text: str, font, max_width: int, stroke: int) -> list[str]:
     return lines
 
 
-def _title_lines(text: str, max_width: int, scale: float) -> tuple[object, list[str], int]:
+def _title_lines(text: str, max_width: int, scale: float, *, language: str = 'en') -> tuple[object, list[str], int]:
     stroke = max(1, round(2 * scale))
     size = max(stroke + 1, round(48 * scale))
     minimum = max(stroke + 1, round(22 * scale))
-    font = load_font(font_path('title_card'), size)
+    if str(language or 'en').strip().lower() == 'en':
+        font_file = font_path('title_card')
+    else:
+        font_file = font_for_text(text, language=language, default_profile='title_card', strict=True)
+    font = load_font(font_file, size)
     lines: list[str] = []
     while size >= minimum:
-        font = load_font(font_path('title_card'), size)
+        font = load_font(font_file, size)
         lines = []
         for paragraph in text.split('\n'):
             lines.extend(_wrap_paragraph(paragraph, font, max_width, stroke) or [''])
         if len(lines) <= 2 and all(_width(font, line, stroke) <= max_width for line in lines):
             return font, lines[:2], stroke
         size -= max(1, round(2 * scale))
-    font = load_font(font_path('title_card'), minimum)
+    font = load_font(font_file, minimum)
     lines = []
     for paragraph in text.split('\n'):
         lines.extend(_wrap_paragraph(paragraph, font, max_width, stroke))
@@ -157,7 +161,7 @@ def _clip(line: str, font, max_width: int, stroke: int) -> str:
     return (line + '…') if line else '…'
 
 
-def render(brand: BrandOverlay, width: int, height: int, dest: Path) -> tuple[Path | None, float]:
+def render(brand: BrandOverlay, width: int, height: int, dest: Path, *, language: str = 'en') -> tuple[Path | None, float]:
     """Full-frame transparent PNG and the fraction below which a top hook must sit."""
     if not active(brand):
         return None, 0
@@ -187,7 +191,7 @@ def render(brand: BrandOverlay, width: int, height: int, dest: Path) -> tuple[Pa
         canvas.alpha_composite(title_image, (x, y))
         title_bottom = y + title_image.height
     elif brand.title_enabled:
-        font, lines, stroke = _title_lines(brand.title, max(40, round(width * .62)), scale)
+        font, lines, stroke = _title_lines(brand.title, max(40, round(width * .62)), scale, language=language)
         draw = ImageDraw.Draw(canvas)
         line_gap = max(2, round(8 * scale))
         y = margin_top

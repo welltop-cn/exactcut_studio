@@ -6,7 +6,7 @@ from .errors import ValidationError
 
 
 MATERIAL_RE = re.compile(
-    r"^(?P<date>\d{8})_(?P<type>type[A-Za-z0-9]+)_(?P<creator1>[^_]+)_(?P<creator2>[^_]+)_(?P<seq>\d+)_#(?P<novel_id>\d+)#\.mp4$"
+    r"^(?P<date>\d{8})_(?P<type>type[A-Za-z0-9]+)_(?P<creator1>[^_]+)_(?P<creator2>[^_]+)_(?P<seq>\d+)_#(?P<novel_id>\d+)#(?:_(?P<lang>ja|ko))?\.mp4$"
 )
 
 
@@ -35,12 +35,17 @@ def build_material_filename(
     creator2: str,
     seq: int,
     drama_id: str,
+    *,
+    subtitle_language: str = "en",
 ) -> str:
+    from .dialogue_subtitles import normalize_language
     if str(creator2).strip().lower() == 'agent':
         creator2 = 'agent'
+    lang = normalize_language(subtitle_language)
+    lang_suffix = f"_{lang}" if lang != "en" else ""
     filename = (
         f"{business_date}_{normalize_type(material_type)}_{clean_token(author, '编导姓名')}_"
-        f"{clean_token(creator2, 'Creator 2')}_{int(seq)}_#{str(drama_id).strip('#')}#.mp4"
+        f"{clean_token(creator2, 'Creator 2')}_{int(seq)}_#{str(drama_id).strip('#')}#{lang_suffix}.mp4"
     )
     validate_material_filename(filename)
     return filename
@@ -50,7 +55,9 @@ def validate_material_filename(filename: str) -> dict[str, str]:
     match = MATERIAL_RE.fullmatch(filename)
     if not match:
         raise ValidationError(
-            "文件名不符合 {date}_type{X}_{编导姓名}_{creator2}_{seq}_#{novel_id}#.mp4："
+            "文件名不符合 {date}_type{X}_{编导姓名}_{creator2}_{seq}_#{novel_id}#[_{ja|ko}].mp4："
             f"{filename}"
         )
-    return match.groupdict()
+    parsed = match.groupdict()
+    parsed["lang"] = parsed.get("lang") or "en"
+    return parsed

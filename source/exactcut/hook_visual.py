@@ -17,7 +17,15 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 from .hook_emphasis import manual_emphasis
-from .fonts import font_path as bundled_font_path, load_font
+from .fonts import (
+    cjk_profile_for_language,
+    font_for_text,
+    font_path as bundled_font_path,
+    has_cjk_or_kana,
+    has_hangul,
+    load_font,
+    missing_glyphs,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -212,6 +220,19 @@ def _accent_phrase(hook_text: str, style_id: str, signals: list[str]) -> str:
     return ""
 
 
+_HOOK_NO_LINE_START = set('、。，．！？：；）」』】〉》〕］｝・ー〜～…‥')
+_HOOK_NO_LINE_END = set('（「『【〈《〔［｛')
+
+
+def _ensure_hook_font_coverage(font_file: str, hook_text: str, language: str, fallback_profile: str) -> str:
+    if str(language or 'en').strip().lower() == 'en':
+        return font_file
+    plain = re.sub(r"\*\*(.+?)\*\*", r"\1", hook_text or "", flags=re.S)
+    if not plain.strip() or not missing_glyphs(font_file, plain):
+        return font_file
+    return font_for_text(plain, language=language, default_profile=fallback_profile, strict=True)
+
+
 def choose_hook_visual(
     plan: dict[str, Any],
     frame_profile: dict[str, Any],
@@ -219,6 +240,7 @@ def choose_hook_visual(
     forced_style: str | None = None,
     config: dict[str, Any] | None = None,
     emphasis: dict[str, Any] | None = None,
+    language: str = 'en',
 ) -> dict[str, Any]:
     payload = config or _load_config()
     scores, signals = _story_scores(plan, payload)
@@ -272,6 +294,7 @@ def choose_hook_visual(
         matched = sorted(set(signals[style_id]))
         font_path = bundled_font_path(style_id)
     hook_text = str(plan.get("hook_text") or "")
+    font_path = _ensure_hook_font_coverage(font_path, hook_text, language, cjk_profile_for_language(language))
     reason_bits = [f"剧情匹配 {', '.join(matched[:4])}" if matched else "剧情信号较弱"]
     reason_bits.append(
         f"首帧顶部为{temperature}/{frame_profile.get('dominant_hue', 'neutral')}，"
@@ -305,12 +328,14 @@ def resolve_hook_visual(
     *,
     forced_style: str | None = None,
     emphasis: dict[str, Any] | None = None,
+    language: str = 'en',
 ) -> dict[str, Any]:
     return choose_hook_visual(
         plan,
         extract_first_frame_profile(video_path, temp_dir),
         forced_style=forced_style,
         emphasis=emphasis,
+        language=language,
     )
 
 
@@ -318,14 +343,58 @@ def _font(path: str, size: int):
     return load_font(path, size)
 
 
-def apply_hook_typography(decision, options):
-    if options.font != 'auto':
+def apply_hook_typography(decision, options, *, language: str = 'en', hook_text: str = ''):
+    if options.font == 'cjk':
+        decision['font_path'] = bundled_font_path(cjk_profile_for_language(language))
+    elif options.font != 'auto':
         decision['font_path'] = bundled_font_path(HOOK_FONT_PROFILES[options.font])
+    if hook_text:
+        decision['font_path'] = _ensure_hook_font_coverage(
+            decision['font_path'], hook_text, language, cjk_profile_for_language(language),
+        )
     if options.text_color:
         decision['palette'].update(base_l1=options.text_color, base_l2=options.text_color)
     if options.accent_color:
         decision['palette']['accent'] = options.accent_color
     decision['font_size_override'] = options.font_size
+
+
+def _split_cjk_token(token: str, probe: Any, font: Any, max_width: int) -> list[str]:
+    if not (has_cjk_or_kana(token) or has_hangul(token)):
+        return [token]
+    lines: list[str] = []
+    current = ''
+    for ch in token:
+        trial = current + ch
+        if current and probe.textlength(trial, font=font) > max_width:
+            if ch in _HOOK_NO_LINE_START and len(current) > 1:
+                lines.append(current[:-1])
+                current = current[-1] + ch
+            elif current[-1] in _HOOK_NO_LINE_END and len(current) > 1:
+                lines.append(current[:-1])
+                current = current[-1] + ch
+            else:
+                lines.append(current)
+                current = ch
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _line_offsets(lines: list[str], clean: str) -> list[int] | None:
+    """Map each wrapped line back to its exact start index in plain_hook(text)."""
+    offsets: list[int] = []
+    cursor = 0
+    for index, line in enumerate(lines):
+        if index > 0 and cursor < len(clean) and clean[cursor] == ' ':
+            cursor += 1
+        if not clean.startswith(line, cursor):
+            return None
+        offsets.append(cursor)
+        cursor += len(line)
+    return offsets if cursor == len(clean) else None
 
 
 def _wrap_lines(
@@ -357,7 +426,13 @@ def _wrap_lines(
             else:
                 if current:
                     result.append(current)
-                current = word
+                    current = ""
+                if probe.textlength(word, font=font) > max_width and (has_cjk_or_kana(word) or has_hangul(word)):
+                    parts = _split_cjk_token(word, probe, font, max_width)
+                    result.extend(parts[:-1])
+                    current = parts[-1]
+                else:
+                    current = word
         if current:
             result.append(current)
         return result
@@ -409,13 +484,19 @@ def _wrap_lines(
 
 @lru_cache(maxsize=512)
 def validate_hook_layout(hook_text: str, video_w: int = 1080, video_h: int = 1920,
-                         *, font='auto', font_size=None, style='auto') -> None:
+                         *, font='auto', font_size=None, style='auto', language='en') -> None:
     if not hook_text.strip():
         return
     # Frame-dependent auto routing can select any supported font at render time.
     for selected in sorted(AUTO_STYLE_IDS | {'default'}) if style == 'auto' else [style]:
-        decision = choose_hook_visual({'hook_text': hook_text}, {}, forced_style=selected)
-        path = bundled_font_path(HOOK_FONT_PROFILES[font]) if font != 'auto' else decision['font_path']
+        decision = choose_hook_visual({'hook_text': hook_text}, {}, forced_style=selected, language=language)
+        if font == 'cjk':
+            path = bundled_font_path(cjk_profile_for_language(language))
+        elif font != 'auto':
+            path = bundled_font_path(HOOK_FONT_PROFILES[font])
+        else:
+            path = decision['font_path']
+        path = _ensure_hook_font_coverage(path, hook_text, language, cjk_profile_for_language(language))
         _wrap_lines(hook_text, path, video_w, video_h, font_size)
 
 
@@ -478,9 +559,12 @@ def render_personalized_hook_png(
     accent_phrase = str(decision.get("accent_phrase") or "")
     emphasis = decision.get('emphasis')
     spans = emphasis['highlights'] if emphasis is not None else None
-    if emphasis is not None and emphasis['text'] != ' '.join(lines):
-        from .errors import ValidationError
-        raise ValidationError('Hook 强调结果与当前文案不一致，请重新制作')
+    offsets: list[int] | None = None
+    if emphasis is not None:
+        offsets = _line_offsets(lines, emphasis['text'])
+        if offsets is None:
+            from .errors import ValidationError
+            raise ValidationError('Hook 强调结果与当前文案不一致，请重新制作')
     stroke_width = max(1, round(size / 60))
     if style_id in {"danger_warning", "raw_conflict"}:
         stroke_width += 1
@@ -493,8 +577,8 @@ def render_personalized_hook_png(
     stroke = _hex_rgba(palette["stroke"], 245)
     glow_radius = 4 if style_id == "neon_reversal" else 2 if style_id in {"cold_mystery", "ceo_luxury"} else 0
     y = y_start
-    line_start = 0
     for index, line in enumerate(lines):
+        line_start = offsets[index] if offsets is not None else 0
         line_base = base_l2 if index else base_l1
         split = _accent_split(line, accent_phrase)
         if spans is not None:
@@ -546,7 +630,6 @@ def render_personalized_hook_png(
             )
             px += int(probe.textlength(text, font=font))
         y += size + line_gap
-        line_start += len(line) + 1
     bbox = canvas.getbbox()
     horizontal_margin = int(video_w * (1 - HOOK_WIDTH_RATIO) / 2)
     if bbox and (bbox[0] < horizontal_margin or bbox[2] > video_w - horizontal_margin

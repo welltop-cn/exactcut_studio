@@ -241,8 +241,14 @@ def batch_response(batch_id, job=None):
         plan = result['runtime'].get('plan') or result.get('plan') or {}
         prefetch_jobs = [item for item in jobs if item.get('action') == 'prefetch'
                          and batch_control.belongs(item)]
+        confirmed = read_json(workflow.folder(batch_id) / 'confirmed.json') if (workflow.folder(batch_id) / 'confirmed.json').exists() else {}
+        active_lang = (confirmed.get('subtitle_language')
+                       or result['runtime'].get('subtitle_language')
+                       or result['draft'].get('subtitle_language')
+                       or 'en')
         result['runtime'].update(download_progress(workflow.folder(batch_id), result['draft']['drama_id'],
-                                                   plan.get('required', []), prefetch_jobs))
+                                                   plan.get('required', []), prefetch_jobs,
+                                                   language=active_lang))
     if job:
         result['submission'] = {key: job.get(key) for key in ('id', 'action', 'status', 'created', 'request_id')}
         result['submission']['queue_position'] = job_response(job)['queue_position']
@@ -251,6 +257,7 @@ def batch_response(batch_id, job=None):
 
 def prefetch_sources(batch_id, data, actor):
     from . import source_prefetch
+    from .dialogue_subtitles import normalize_language
     from .runtime import require_material_fetch
     path = workflow.folder(batch_id)
     source_prefetch.ensure_editable(path)
@@ -258,22 +265,27 @@ def prefetch_sources(batch_id, data, actor):
         write_json_atomic(path / 'source-prefetch.json', {'drama_id': '', 'episodes': []})
         return {'drama_id': '', 'episodes': [], 'timing_explanation': []}
     drama, episodes, manifest = source_prefetch.snapshot(data.get('draft'))
+    language = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
     # Index already-local frame sources even when external fetching is disabled.
     # Missing originals and legacy requests still require fetch authorization.
-    if not episodes or any(ep not in manifest.frame_episodes or source_prefetch.signature(drama, ep) is None for ep in episodes):
+    if not episodes or any(ep not in manifest.frame_episodes or source_prefetch.signature(drama, ep, language=language) is None for ep in episodes):
         require_material_fetch()
-    write_json_atomic(path / 'source-prefetch.json', {'drama_id': drama, 'episodes': episodes,
-                                                    'frame_episodes': sorted(manifest.frame_episodes)})
+    desired = {'drama_id': drama, 'episodes': episodes,
+               'frame_episodes': sorted(manifest.frame_episodes)}
+    if language != 'en':
+        desired['subtitle_language'] = language
+    write_json_atomic(path / 'source-prefetch.json', desired)
     # Managed callers do not hold LOCK; legacy callers do. Keep one lock order
     # before stored_jobs() acquires LOCK again while reading existing jobs.
     with LOCK, PREFETCH_LOCK:
         jobs = [job for job in stored_jobs() if job.get('batch_id') == batch_id
                 and job.get('action') == 'prefetch' and (not job.get('instance') or batch_control.belongs(job))]
-        result = source_prefetch.status(path, drama, episodes, jobs, manifest)
+        result = source_prefetch.status(path, drama, episodes, jobs, manifest, language=language)
         missing = [e['episode'] for e in result['episodes'] if e['status'] == 'waiting'
                    or (e['status'] == 'failed' and data.get('retry') is True)]
         covered = {episode for job in jobs
-                   if job.get('project') == drama and batch_control.belongs(job)
+                   if job.get('project') == drama and source_prefetch._job_language(job) == language
+                   and batch_control.belongs(job)
                    and job.get('status') in {'queued', 'running'}
                    for episode in job.get('episodes', [])}
         missing = [episode for episode in missing if episode not in covered]
@@ -281,6 +293,8 @@ def prefetch_sources(batch_id, data, actor):
             job = {'id': uuid.uuid4().hex, 'batch_id': batch_id, 'project': drama, 'episodes': missing,
                    'actor': actor, 'action': 'prefetch', 'created': time.time(), 'status': 'queued',
                    'instance': instance_marker()}
+            if language != 'en':
+                job['subtitle_language'] = language
             cmd = [sys.executable, '-u', '-m', 'exactcut.source_prefetch', batch_id, job['id'], instance_marker()]
             job['command'] = cmd
             save(job)
@@ -1451,6 +1465,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, result)
                 if suffix == 'originals' or suffix.startswith('originals/'):
                     return self._originals(path, suffix)
+                if suffix == 'subtitle-languages':
+                    return self._subtitle_languages(path)
                 if suffix.startswith(('preview-url/', 'download/')):
                     from . import preview_oss
                     original = suffix.startswith('download/')
@@ -1565,6 +1581,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/template.xlsx':
             return self.respond(200, (CODE_ROOT / 'templates/标准剪辑需求_模板.xlsx').read_bytes(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         self.respond(404, {'error': '不存在'})
+
+    def _subtitle_languages(self, path):
+        from . import originals
+        document = read_json(path / 'draft.json') or {}
+        inner = document.get('draft') if isinstance(document.get('draft'), dict) else {}
+        saved = str(inner.get('drama_id') or document.get('drama_id') or '').strip()
+        query = getattr(self, 'query', {}) or {}
+        requested = str(query.get('drama_id', [''])[0] or '').strip()
+        refresh = str(query.get('refresh', [''])[0] or '').strip() == '1'
+        drama_id = requested or saved
+        try:
+            return self.respond(200, originals.subtitle_languages(drama_id, refresh=refresh))
+        except originals.OriginalsUnavailable as exc:
+            return self.respond(exc.status, {'error': str(exc)})
+        except RuntimeError as exc:
+            return self.respond(400, {'error': str(exc)})
 
     def _originals(self, path, suffix):
         from . import originals

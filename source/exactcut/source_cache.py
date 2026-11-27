@@ -1,4 +1,4 @@
-"""Episode files keyed by drama and episode, outside any batch directory."""
+"""Episode and subtitle files keyed by drama, variant, and episode, outside any batch directory."""
 from __future__ import annotations
 
 import contextvars
@@ -17,6 +17,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from .dialogue_subtitles import normalize_language, read_srt_file, subtitle_locale, uses_clean_source
 from .runtime import data_root, source_root
 from .storage import GIB, require_space, policy
 from .util import file_sha256, now_iso, write_json_atomic
@@ -24,12 +25,13 @@ from . import diagnostics as diag
 
 EVICT_BELOW = 20 * GIB
 EPISODE_BUDGET = 2 * GIB
+SUBTITLE_BUDGET = 4 * 1024 * 1024
 FETCH_TOTAL_TIMEOUT = 7200
 FETCH_IDLE_TIMEOUT = 300
 EPISODE_TEXT = re.compile(r'EP([1-9]\d{0,2})(?!\d)')
 _REUSED = contextvars.ContextVar('exactcut_source_reused', default=())
 _EXCLUSIVE = contextvars.ContextVar('exactcut_exclusive_episodes', default=frozenset())
-_HELD: dict[tuple[str, str], object] = {}
+_HELD: dict[tuple[str, str, str], object] = {}
 
 
 def check_drama(drama_id: str) -> None:
@@ -43,25 +45,54 @@ def check_episode(episode: str) -> None:
         raise RuntimeError(f'无效集号：{episode}')
 
 
+def check_variant(variant: str) -> str:
+    if variant in {'embedded', 'clean'}:
+        return variant
+    if re.fullmatch(r'subtitles/(?:ja-JP|ko-KR)', variant or ''):
+        return variant
+    raise RuntimeError(f'无效物料类型：{variant}')
+
+
+def _variant_dir(drama_id: str, variant: str) -> Path:
+    base = source_root() / drama_id
+    if variant == 'embedded':
+        return base
+    if variant == 'clean':
+        return base / 'clean'
+    locale = variant.split('/', 1)[1]
+    return base / 'subtitles' / locale
+
+
+def _resource_path(drama_id: str, variant: str, episode: str) -> Path:
+    suffix = '.srt' if variant.startswith('subtitles/') else '.mp4'
+    return _variant_dir(drama_id, variant) / f'{episode}{suffix}'
+
+
+def _lock_path(drama_id: str, variant: str, episode: str) -> Path:
+    return _variant_dir(drama_id, variant) / f'{episode}.lock'
+
+
 def reused_episodes() -> list[str]:
     return list(_REUSED.get())
 
 
 @contextmanager
-def episode_lock(drama_id: str, episode: str, *, blocking=True):
+def episode_lock(drama_id: str, episode: str, *, blocking=True, variant: str = 'embedded'):
     check_drama(drama_id)
     check_episode(episode)
-    path = source_root() / drama_id / f'{episode}.lock'
+    variant = check_variant(variant)
+    path = _lock_path(drama_id, variant, episode)
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o750)
+    key = (drama_id, variant, episode)
     held = _EXCLUSIVE.get()
-    token = _EXCLUSIVE.set(held | {(drama_id, episode)})
+    token = _EXCLUSIVE.set(held | {key})
     try:
         with path.open('a+') as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
-                diag.event('source.lock_wait', drama_id=drama_id, episode=episode)
+                diag.event('source.lock_wait', drama_id=drama_id, variant=variant, episode=episode)
                 from .stage_results import ResourceDeferred
                 raise ResourceDeferred(time.time() + 1, f'正片正在使用：{episode}，稍后重试') from None
             try:
@@ -72,32 +103,40 @@ def episode_lock(drama_id: str, episode: str, *, blocking=True):
         _EXCLUSIVE.reset(token)
 
 
-def hold_shared(drama_id: str, episode: str) -> None:
-    """Shared lock held until this process exits. Review and master call this before opening the mp4."""
-    key = (drama_id, episode)
+def hold_shared(drama_id: str, episode: str, *, variant: str = 'embedded') -> None:
+    """Shared lock held until this process exits. Review and master call this before opening the file."""
+    check_drama(drama_id)
+    check_episode(episode)
+    variant = check_variant(variant)
+    key = (drama_id, variant, episode)
     if key in _HELD:
         return
-    path = source_root() / drama_id / f'{episode}.lock'
+    path = _lock_path(drama_id, variant, episode)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open('a+')
     fcntl.flock(handle, fcntl.LOCK_SH)
     _HELD[key] = handle
 
 
-def _cache_key(path: Path):
+def _cache_key(path: Path) -> tuple[str, str, str] | None:
     try:
-        relative = Path(path).resolve().relative_to(source_root())
+        relative = Path(path).resolve().relative_to(source_root().resolve())
     except (OSError, RuntimeError, ValueError):
         return None
-    if len(relative.parts) != 2 or not relative.parts[1].endswith('.mp4'):
-        return None
-    return relative.parts[0], Path(relative.parts[1]).stem
+    parts = relative.parts
+    if len(parts) == 2 and parts[1].endswith('.mp4'):
+        return parts[0], 'embedded', Path(parts[1]).stem
+    if len(parts) == 3 and parts[1] == 'clean' and parts[2].endswith('.mp4'):
+        return parts[0], 'clean', Path(parts[2]).stem
+    if len(parts) == 4 and parts[1] == 'subtitles' and parts[2] in {'ja-JP', 'ko-KR'} and parts[3].endswith('.srt'):
+        return parts[0], f'subtitles/{parts[2]}', Path(parts[3]).stem
+    return None
 
 
 def hold_shared_for(path: Path) -> None:
     key = _cache_key(path)
     if key:
-        hold_shared(*key)
+        hold_shared(key[0], key[2], variant=key[1])
 
 
 @contextmanager
@@ -107,7 +146,7 @@ def shared_for(path: Path):
     if key is None or key in _HELD:
         yield
         return
-    lock = source_root() / key[0] / f'{key[1]}.lock'
+    lock = _lock_path(key[0], key[1], key[2])
     lock.parent.mkdir(parents=True, exist_ok=True)
     handle = lock.open('a+')
     try:
@@ -129,8 +168,19 @@ def _usable(path: Path) -> bool:
     return True
 
 
-def _reserve_for_fetch() -> None:
+def _usable_subtitle(path: Path, episode: str = '') -> bool:
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        read_srt_file(path, episode=episode)
+    except (FileNotFoundError, RuntimeError, ValueError, OSError):
+        return False
+    return True
+
+
+def _reserve_for_fetch(*, budget_bytes: int | None = None) -> None:
     limits = policy()
+    budget = limits['episode_budget_bytes'] if budget_bytes is None else budget_bytes
     root = source_root()
     root.mkdir(parents=True, exist_ok=True)
     anchor = root
@@ -139,17 +189,30 @@ def _reserve_for_fetch() -> None:
     free = shutil.disk_usage(anchor).free
     total = source_bytes(root)
     reclaim = max(limits['source_evict_below_bytes'] - free,
-                  total + limits['episode_budget_bytes'] - limits['source_cache_bytes'])
+                  total + budget - limits['source_cache_bytes'])
     if reclaim > 0:
         evict_oldest(required_bytes=reclaim)
-    if source_bytes(root) + limits['episode_budget_bytes'] > limits['source_cache_bytes']:
+    if source_bytes(root) + budget > limits['source_cache_bytes']:
         raise ValueError('正片缓存容量不足：使用中的正片不能回收，请归档已完成批次或调整缓存上限')
-    require_space(root, limits['episode_budget_bytes'])
+    require_space(root, budget)
 
 
-def source_bytes(root):
-    return sum(path.stat().st_size for path in root.glob('*/*.mp4')
-               if not path.parent.is_symlink() and not path.is_symlink() and path.is_file())
+def _no_symlink_under(root: Path, path: Path) -> bool:
+    cursor = path
+    while cursor != root:
+        if cursor.is_symlink():
+            return False
+        cursor = cursor.parent
+    return True
+
+
+def source_bytes(root: Path) -> int:
+    total = 0
+    for pattern in ('*/*.mp4', '*/clean/*.mp4', '*/subtitles/*/*.srt'):
+        for path in root.glob(pattern):
+            if path.is_file() and _no_symlink_under(root, path):
+                total += path.stat().st_size
+    return total
 
 
 def hub_script() -> Path:
@@ -168,7 +231,45 @@ def _fetch_argv() -> list[str] | None:
     return None
 
 
-def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_progress=None) -> None:
+def _fetch_clean_argv() -> list[str] | None:
+    if os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') != '1':
+        return None
+    raw = os.environ.get('EXACTCUT_CLEAN_FETCH_CMD', '').strip()
+    if raw:
+        return shlex.split(raw)
+    script = hub_script()
+    if script.is_file():
+        return [sys.executable, str(script), 'fetch-clean-episode']
+    return None
+
+
+def _fetch_subtitle_argv() -> list[str] | None:
+    if os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') != '1':
+        return None
+    raw = os.environ.get('EXACTCUT_SUBTITLE_FETCH_CMD', '').strip()
+    if raw:
+        return shlex.split(raw)
+    script = hub_script()
+    if script.is_file():
+        return [sys.executable, str(script), 'fetch-subtitle']
+    return None
+
+
+def _head_subtitle_argv() -> list[str] | None:
+    if os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') != '1':
+        return None
+    raw = os.environ.get('EXACTCUT_SUBTITLE_HEAD_CMD', '').strip()
+    if raw:
+        return shlex.split(raw)
+    if os.environ.get('EXACTCUT_SUBTITLE_FETCH_CMD', '').strip():
+        return None
+    script = hub_script()
+    if script.is_file():
+        return [sys.executable, str(script), 'head-subtitle']
+    return None
+
+
+def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_progress=None, *, variant: str = 'embedded') -> None:
     from .runtime import require_material_fetch
     part = dest.with_name(dest.name + '.part')
     part.parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +279,7 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
     started = time.monotonic()
     tail = deque(maxlen=8)
     reader = None
-    diag.event('source.fetch_started', drama_id=drama_id, episode=episode)
+    diag.event('source.fetch_started', drama_id=drama_id, variant=variant, episode=episode)
 
     def on_term(signum, frame):
         raise SystemExit(128 + signum)
@@ -197,7 +298,7 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
         code = _wait_fetch(process, part, episode, on_progress)
         reader.join(timeout=1)
         if code != 0:
-            diag.event('source.fetch_failed', level='error', drama_id=drama_id, episode=episode,
+            diag.event('source.fetch_failed', level='error', drama_id=drama_id, variant=variant, episode=episode,
                        exit_code=code, provider_error=''.join(tail)[-1800:])
             raise RuntimeError(f'物料命令失败：{episode}')
         from .material_download import validate_downloaded_video
@@ -206,13 +307,13 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
         size = part.stat().st_size
         os.replace(part, dest)
         write_json_atomic(dest.with_suffix('.json'), {
-            'sha256': digest, 'bytes': size, 'fetched_at': now_iso(), 'complete': True,
+            'sha256': digest, 'bytes': size, 'fetched_at': now_iso(), 'complete': True, 'variant': variant,
         })
         success = True
-        diag.event('source.fetch_completed', drama_id=drama_id, episode=episode, bytes=size,
+        diag.event('source.fetch_completed', drama_id=drama_id, variant=variant, episode=episode, bytes=size,
                    duration_ms=round((time.monotonic()-started)*1000), sha256=digest)
     except BaseException as exc:
-        diag.event('source.fetch_aborted', level='error', drama_id=drama_id, episode=episode, error=exc,
+        diag.event('source.fetch_aborted', level='error', drama_id=drama_id, variant=variant, episode=episode, error=exc,
                    duration_ms=round((time.monotonic()-started)*1000))
         raise
     finally:
@@ -232,13 +333,87 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
             process.stdout.close()
 
 
-def _incoming_download(part: Path):
-    """Bytes already on disk for this episode, including oss2's resumable temp file.
+def _parse_etag_from_output(output: str) -> str:
+    for raw in reversed(output.splitlines()):
+        line = raw.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get('etag'):
+            return str(payload['etag']).strip('"')
+    return ''
 
-    oss2 writes ``<dest>.part.tmp-<random>`` and renames it to ``<dest>.part`` only
-    after every part finishes. Watching only the final name treats a live download
-    as idle for the whole episode.
-    """
+
+def _remote_subtitle_etag(drama_id: str, locale: str, episode: str) -> str | None:
+    argv = _head_subtitle_argv()
+    if argv is None:
+        return None
+    try:
+        result = subprocess.run(
+            argv + [drama_id, locale, episode],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        diag.event('source.subtitle_head_failed', level='warning', drama_id=drama_id, locale=locale, episode=episode, error=exc)
+        return None
+    if result.returncode != 0:
+        diag.event('source.subtitle_head_failed', level='warning', drama_id=drama_id, locale=locale, episode=episode,
+                   exit_code=result.returncode, stderr=(result.stderr or '')[-400:])
+        return None
+    etag = _parse_etag_from_output(result.stdout or '')
+    return etag or None
+
+
+def _run_fetch_subtitle(argv: list[str], drama_id: str, locale: str, episode: str, dest: Path) -> None:
+    from .runtime import require_material_fetch
+    part = dest.with_name(dest.name + '.part')
+    part.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    diag.event('source.subtitle_fetch_started', drama_id=drama_id, locale=locale, episode=episode)
+    try:
+        require_material_fetch()
+        result = subprocess.run(
+            argv + [drama_id, locale, episode, str(part)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            diag.event('source.subtitle_fetch_failed', level='error', drama_id=drama_id, locale=locale,
+                       episode=episode, exit_code=result.returncode, provider_error=(result.stdout or '')[-1800:])
+            raise RuntimeError(f'缺少字幕文件：{episode}（{locale}）')
+        read_srt_file(part, episode=episode)
+        digest = file_sha256(part)
+        size = part.stat().st_size
+        etag = _parse_etag_from_output(result.stdout or '')
+        os.replace(part, dest)
+        meta = {
+            'sha256': digest,
+            'bytes': size,
+            'fetched_at': now_iso(),
+            'complete': True,
+            'variant': f'subtitles/{locale}',
+            'locale': locale,
+        }
+        if etag:
+            meta['etag'] = etag
+        write_json_atomic(dest.with_suffix('.json'), meta)
+        diag.event('source.subtitle_fetch_completed', drama_id=drama_id, locale=locale, episode=episode,
+                   bytes=size, duration_ms=round((time.monotonic() - started) * 1000), sha256=digest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def _incoming_download(part: Path):
+    """Bytes already on disk for this episode, including oss2's resumable temp file."""
     paths = [part, *sorted(part.parent.glob(part.name + '.tmp-*'))]
     signature = []
     files = 0
@@ -297,23 +472,56 @@ def _wait_fetch(process, part: Path, episode: str, on_progress=None) -> int:
     return process.returncode
 
 
-def _ensure_one(drama_id: str, episode: str, on_progress=None) -> tuple[Path, bool]:
-    dest = source_root() / drama_id / f'{episode}.mp4'
+def _ensure_one(drama_id: str, episode: str, on_progress=None, *, variant: str = 'embedded') -> tuple[Path, bool]:
+    dest = _resource_path(drama_id, variant, episode)
     if _usable(dest):
-        diag.event('source.cache_hit', drama_id=drama_id, episode=episode)
+        diag.event('source.cache_hit', drama_id=drama_id, variant=variant, episode=episode)
         return dest, True
-    with episode_lock(drama_id, episode, blocking=False):
-        # Another downloader may have published between the first check and locking.
+    with episode_lock(drama_id, episode, blocking=False, variant=variant):
         if _usable(dest):
             return dest, True
         _reserve_for_fetch()
-        argv = _fetch_argv()
+        argv = _fetch_clean_argv() if variant == 'clean' else _fetch_argv()
         if argv is None:
-            diag.event('source.unavailable', level='error', drama_id=drama_id, episode=episode, reason='fetch_command_missing')
-            raise RuntimeError(f'缺少剪辑必需正片：{episode}')
-        _run_fetch(argv, drama_id, episode, dest, on_progress)
+            diag.event('source.unavailable', level='error', drama_id=drama_id, variant=variant, episode=episode, reason='fetch_command_missing')
+            label = '无字幕正片' if variant == 'clean' else '剪辑必需正片'
+            raise RuntimeError(f'缺少{label}：{episode}')
+        if variant == 'embedded':
+            _run_fetch(argv, drama_id, episode, dest, on_progress)
+        else:
+            _run_fetch(argv, drama_id, episode, dest, on_progress, variant=variant)
         if not _usable(dest):
-            raise RuntimeError(f'缺少剪辑必需正片：{episode}')
+            label = '无字幕正片' if variant == 'clean' else '剪辑必需正片'
+            raise RuntimeError(f'缺少{label}：{episode}')
+        return dest, False
+
+
+def _ensure_one_subtitle(drama_id: str, locale: str, episode: str, *, refresh: bool = False) -> tuple[Path, bool]:
+    variant = f'subtitles/{locale}'
+    dest = _resource_path(drama_id, variant, episode)
+    usable = _usable_subtitle(dest, episode=episode)
+    if usable and not refresh:
+        diag.event('source.subtitle_cache_hit', drama_id=drama_id, locale=locale, episode=episode)
+        return dest, True
+    if usable and refresh:
+        meta = _read_json(dest.with_suffix('.json'))
+        cached_etag = str(meta.get('etag') or '').strip('"') if isinstance(meta, dict) else ''
+        remote_etag = _remote_subtitle_etag(drama_id, locale, episode)
+        if remote_etag is None or (cached_etag and remote_etag == cached_etag):
+            diag.event('source.subtitle_cache_hit', drama_id=drama_id, locale=locale, episode=episode)
+            return dest, True
+    with episode_lock(drama_id, episode, blocking=False, variant=variant):
+        if _usable_subtitle(dest, episode=episode) and not refresh:
+            return dest, True
+        _reserve_for_fetch(budget_bytes=SUBTITLE_BUDGET)
+        argv = _fetch_subtitle_argv()
+        if argv is None:
+            if _usable_subtitle(dest, episode=episode):
+                return dest, True
+            raise RuntimeError(f'缺少字幕文件：{episode}（{locale}）')
+        _run_fetch_subtitle(argv, drama_id, locale, episode, dest)
+        if not _usable_subtitle(dest, episode=episode):
+            raise RuntimeError(f'字幕文件校验失败：{episode}（{locale}）')
         return dest, False
 
 
@@ -321,13 +529,40 @@ def ensure(drama_id: str, episodes, on_progress=None) -> dict[str, Path]:
     check_drama(drama_id)
     found: dict[str, Path] = {}
     reused: list[str] = []
-    for episode in episodes:
+    for episode in sorted(dict.fromkeys(episodes), key=lambda ep: int(ep[2:]) if re.fullmatch(r'EP\d+', ep or '') else 0):
         check_episode(episode)
-        path, hit = _ensure_one(drama_id, episode, on_progress)
+        path, hit = _ensure_one(drama_id, episode, on_progress, variant='embedded')
         found[episode] = path
         if hit:
             reused.append(episode)
     _REUSED.set(tuple(reused))
+    return found
+
+
+def ensure_clean(drama_id: str, episodes, on_progress=None) -> dict[str, Path]:
+    check_drama(drama_id)
+    found: dict[str, Path] = {}
+    reused: list[str] = []
+    for episode in sorted(dict.fromkeys(episodes), key=lambda ep: int(ep[2:]) if re.fullmatch(r'EP\d+', ep or '') else 0):
+        check_episode(episode)
+        path, hit = _ensure_one(drama_id, episode, on_progress, variant='clean')
+        found[episode] = path
+        if hit:
+            reused.append(episode)
+    _REUSED.set(tuple(reused))
+    return found
+
+
+def ensure_subtitles(drama_id: str, language: str, episodes, *, refresh: bool = False) -> dict[str, Path]:
+    check_drama(drama_id)
+    locale = subtitle_locale(language)
+    if not locale:
+        return {}
+    found: dict[str, Path] = {}
+    for episode in sorted(dict.fromkeys(episodes), key=lambda ep: int(ep[2:]) if re.fullmatch(r'EP\d+', ep or '') else 0):
+        check_episode(episode)
+        path, _ = _ensure_one_subtitle(drama_id, locale, episode, refresh=refresh)
+        found[episode] = path
     return found
 
 
@@ -345,39 +580,75 @@ def _draft_body(payload) -> dict:
     return body if isinstance(body, dict) else payload
 
 
-def _add_confirmed(keep: set[tuple[str, str]], path: Path) -> None:
+def _variants_for_language(language) -> tuple[str, ...]:
+    try:
+        lang = normalize_language(language)
+    except ValueError:
+        lang = 'en'
+    if uses_clean_source(lang):
+        locale = subtitle_locale(lang)
+        return ('clean', f'subtitles/{locale}')
+    return ('embedded',)
+
+
+def _add_resource(keep: set[tuple[str, str, str]], drama: str, episode: str, language) -> None:
+    for variant in _variants_for_language(language):
+        keep.add((drama, variant, episode))
+
+
+def _add_confirmed(keep: set, path: Path, *, with_variant: bool = False) -> None:
     payload = _read_json(path)
     if not isinstance(payload, dict):
         return
     drama = str(payload.get('drama_id') or '').strip()
+    manifest_lang = payload.get('subtitle_language') or 'en'
     for request in payload.get('requests') or []:
         if not isinstance(request, dict):
             continue
+        lang = request.get('subtitle_language') or manifest_lang
         for item in request.get('timeline') or []:
             if not isinstance(item, dict) or item.get('type') != 'episode':
                 continue
             episode = item.get('episode')
             if isinstance(episode, str) and episode:
-                keep.add((drama, episode))
+                if with_variant:
+                    _add_resource(keep, drama, episode, lang)
+                else:
+                    keep.add((drama, episode))
 
 
-def _add_timeline_text(keep: set[tuple[str, str]], path: Path) -> None:
+def _add_timeline_text(keep: set, path: Path, *, with_variant: bool = False) -> None:
     payload = _read_json(path)
     body = _draft_body(payload)
     drama = str(body.get('drama_id') or '').strip()
+    lang = body.get('subtitle_language') or 'en'
     for row in body.get('rows') or []:
         if not isinstance(row, dict):
             continue
         for match in EPISODE_TEXT.finditer(str(row.get('timeline_text') or '')):
             number = int(match.group(1))
             if 1 <= number <= 500:
-                keep.add((drama, f'EP{number}'))
+                if with_variant:
+                    _add_resource(keep, drama, f'EP{number}', lang)
+                else:
+                    keep.add((drama, f'EP{number}'))
+        for clip in row.get('clips') or []:
+            if not isinstance(clip, dict):
+                continue
+            raw_ep = re.sub(r'(?i)^ep', '', str(clip.get('episode') or '').strip())
+            if raw_ep.isdigit() and 1 <= int(raw_ep) <= 500:
+                ep = f'EP{int(raw_ep)}'
+                if with_variant:
+                    _add_resource(keep, drama, ep, lang)
+                else:
+                    keep.add((drama, ep))
 
 
-def _add_plots(keep: set[tuple[str, str]], path: Path) -> None:
+def _add_plots(keep: set, path: Path, *, with_variant: bool = False) -> None:
     payload = _read_json(path)
     body = _draft_body(payload)
     drama = str(body.get('drama_id') or '').strip()
+    lang = body.get('subtitle_language') or 'en'
     for output in body.get('outputs') or []:
         if not isinstance(output, dict):
             continue
@@ -386,12 +657,15 @@ def _add_plots(keep: set[tuple[str, str]], path: Path) -> None:
                 continue
             episode = str(plot.get('episode') or '')
             if episode:
-                keep.add((drama, episode))
+                if with_variant:
+                    _add_resource(keep, drama, episode, lang)
+                else:
+                    keep.add((drama, episode))
 
 
-def named_episodes() -> set[tuple[str, str]]:
-    """Episodes named by unarchived batches. Paused batches count. Archived batches do not."""
-    keep: set[tuple[str, str]] = set()
+def named_resources() -> set[tuple[str, str, str]]:
+    """Variant-aware (drama, variant, episode) resources referenced by unarchived batches."""
+    keep: set[tuple[str, str, str]] = set()
     root = data_root() / '.web-state' / 'batches'
     if not root.is_dir():
         return keep
@@ -401,31 +675,54 @@ def named_episodes() -> set[tuple[str, str]]:
         control = _read_json(batch / 'control.json')
         if isinstance(control, dict) and control.get('archived'):
             continue
+        media_state = _read_json(batch / 'media-state.json')
+        if isinstance(media_state, dict):
+            if (media_state.get('control') or {}).get('archived') or media_state.get('deleted_at'):
+                continue
+            for version in (media_state.get('versions') or {}).values():
+                if not isinstance(version, dict) or version.get('status') not in {'queued', 'processing'}:
+                    continue
+                manifest = version.get('manifest')
+                if isinstance(manifest, dict):
+                    drama = str(manifest.get('drama_id') or '').strip()
+                    lang = manifest.get('subtitle_language') or 'en'
+                    for req in manifest.get('requests') or []:
+                        if not isinstance(req, dict):
+                            continue
+                        req_lang = req.get('subtitle_language') or lang
+                        for item in req.get('timeline') or []:
+                            if isinstance(item, dict) and item.get('type') == 'episode' and item.get('episode'):
+                                _add_resource(keep, drama, str(item['episode']), req_lang)
         confirmed = batch / 'confirmed.json'
         draft = batch / 'draft.json'
         if confirmed.is_file():
-            _add_confirmed(keep, confirmed)
+            _add_confirmed(keep, confirmed, with_variant=True)
         elif draft.is_file():
-            _add_timeline_text(keep, draft)
+            _add_timeline_text(keep, draft, with_variant=True)
         if draft.is_file():
-            _add_plots(keep, draft)
+            _add_plots(keep, draft, with_variant=True)
         wanted = _read_json(batch / 'source-prefetch.json')
         if isinstance(wanted, dict):
             drama = wanted.get('drama_id')
+            lang = wanted.get('subtitle_language') or 'en'
             for episode in wanted.get('episodes', []):
                 try:
                     check_drama(drama)
                     check_episode(episode)
                 except (RuntimeError, TypeError):
                     continue
-                keep.add((drama, episode))
+                _add_resource(keep, drama, episode, lang)
     return keep
 
 
-def _locked_unlink(directory: Path, episode: str, meta: Path) -> bool:
+def named_episodes() -> set[tuple[str, str]]:
+    """Embedded (drama, episode) pairs named by unarchived batches (backward compatible)."""
+    return {(drama, episode) for drama, variant, episode in named_resources() if variant == 'embedded'}
+
+
+def _locked_unlink(directory: Path, episode: str, meta: Path, data_file: Path) -> bool:
     lock = directory / f'{episode}.lock'
-    video = directory / f'{episode}.mp4'
-    if lock.is_symlink():
+    if lock.is_symlink() or data_file.is_symlink():
         return False
     with lock.open('a+') as handle:
         try:
@@ -433,7 +730,7 @@ def _locked_unlink(directory: Path, episode: str, meta: Path) -> bool:
         except BlockingIOError:
             return False
         try:
-            video.unlink(missing_ok=True)
+            data_file.unlink(missing_ok=True)
             meta.unlink(missing_ok=True)
             return True
         finally:
@@ -444,25 +741,40 @@ def evict_oldest(*, required_bytes=None) -> dict[str, int]:
     root = source_root()
     if not root.is_dir():
         return {'removed': 0}
-    keep = named_episodes()
+    keep_resources = named_resources()
+    # Respect tests or callers that monkeypatch named_episodes().
+    for item in named_episodes():
+        if isinstance(item, tuple) and len(item) == 2:
+            keep_resources.add((item[0], 'embedded', item[1]))
     busy = _EXCLUSIVE.get()
     removed = freed = 0
-    for meta in sorted(root.glob('*/*.json'), key=lambda path: path.stat().st_mtime):
-        if meta.is_symlink() or meta.parent.is_symlink():
-            continue
+    candidates: list[tuple[float, Path, Path]] = []
+    for pattern, suffix in (('*/*.json', '.mp4'), ('*/clean/*.json', '.mp4'), ('*/subtitles/*/*.json', '.srt')):
+        for meta in root.glob(pattern):
+            if not _no_symlink_under(root, meta):
+                continue
+            episode = meta.stem
+            if not re.fullmatch(r'EP[1-9]\d{0,2}', episode):
+                continue
+            data_file = meta.with_suffix(suffix)
+            try:
+                mtime = meta.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((mtime, meta, data_file))
+    candidates.sort(key=lambda item: item[0])
+    for _, meta, data_file in candidates:
         episode = meta.stem
-        if not re.fullmatch(r'EP[1-9]\d{0,2}', episode):
-            continue
         payload = _read_json(meta)
         if not isinstance(payload, dict) or payload.get('complete') is not True:
             continue
-        if (meta.parent.name, episode) in keep or (meta.parent.name, episode) in busy:
+        key = _cache_key(data_file)
+        if key is None or key in keep_resources or key in busy:
             continue
-        video = meta.with_suffix('.mp4')
-        if video.is_symlink():
+        if data_file.is_symlink():
             continue
-        size = video.stat().st_size if video.is_file() else 0
-        if _locked_unlink(meta.parent, episode, meta):
+        size = data_file.stat().st_size if data_file.is_file() else 0
+        if _locked_unlink(meta.parent, episode, meta, data_file):
             removed += 1
             freed += size
             if required_bytes is not None and freed >= required_bytes:
@@ -470,12 +782,14 @@ def evict_oldest(*, required_bytes=None) -> dict[str, int]:
     return {'removed': removed}
 
 
-def cached_names(drama_id: str) -> list[str]:
+def cached_names(drama_id: str, *, variant: str = 'embedded') -> list[str]:
     check_drama(drama_id)
-    root = source_root() / drama_id
-    if not root.is_dir():
+    variant = check_variant(variant)
+    directory = _variant_dir(drama_id, variant)
+    if not directory.is_dir():
         return []
-    return sorted(path.stem for path in root.glob('EP*.mp4') if path.is_file() and not path.is_symlink())
+    suffix = '.srt' if variant.startswith('subtitles/') else '.mp4'
+    return sorted(path.stem for path in directory.glob(f'EP*{suffix}') if path.is_file() and not path.is_symlink())
 
 
 def main(argv=None) -> int:

@@ -547,7 +547,23 @@ class OssStore:
             raise HubError(f"OSS 拷贝失败: {source_key} → {target_key}")
         return True
 
-    def download(self, key: str, path: Path) -> None:
+    def head_meta(self, key: str, *, source: bool = False) -> dict[str, Any] | None:
+        bucket = self.source if source else self.target
+        try:
+            meta = bucket.head_object(key)
+        except oss2.exceptions.NoSuchKey:
+            return None
+        except oss2.exceptions.OssError as exc:
+            if getattr(exc, "status", None) == 404:
+                return None
+            raise
+        return {
+            "etag": str(getattr(meta, "etag", "") or "").strip('"'),
+            "bytes": int(getattr(meta, "content_length", 0) or 0),
+        }
+
+    def download(self, key: str, path: Path, *, source: bool = False) -> None:
+        bucket = self.source if source else self.target
         path.parent.mkdir(parents=True, exist_ok=True)
         progress = path.with_name(path.name + ".progress.json")
 
@@ -562,7 +578,7 @@ class OssStore:
             for attempt in range(8):
                 try:
                     oss2.resumable_download(
-                        self.target,
+                        bucket,
                         key,
                         str(path),
                         multiget_threshold=32 * 1024 * 1024,
@@ -578,6 +594,35 @@ class OssStore:
                     time.sleep(min(2 * (attempt + 1), 10))
         finally:
             progress.unlink(missing_ok=True)
+
+    def download_small(self, key: str, path: Path, *, source: bool = False, max_bytes: int = 10 * 1024 * 1024) -> dict[str, Any] | None:
+        """Download a small object via a single bounded GET and return the exact ETag of the downloaded bytes."""
+        bucket = self.source if source else self.target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(4):
+            try:
+                resp = bucket.get_object(key)
+                content_length = getattr(resp, "content_length", None)
+                if content_length is not None and int(content_length) > max_bytes:
+                    resp.close()
+                    raise RuntimeError(f"字幕对象超过大小上限（{content_length} > {max_bytes} bytes）：{key}")
+                data = resp.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise RuntimeError(f"字幕对象超过大小上限（>{max_bytes} bytes）：{key}")
+                path.write_bytes(data)
+                etag = str(getattr(resp, "etag", "") or (getattr(resp, "headers", {}) or {}).get("ETag", "")).strip('"')
+                return {"etag": etag, "bytes": len(data)}
+            except oss2.exceptions.NoSuchKey:
+                return None
+            except oss2.exceptions.OssError as exc:
+                if getattr(exc, "status", None) == 404:
+                    return None
+                raise
+            except (requests.exceptions.RequestException, oss2.exceptions.RequestError):
+                if attempt == 3:
+                    raise
+                time.sleep(min(2 * (attempt + 1), 6))
+        return None
 
 
 class FeishuClient:
@@ -2414,6 +2459,58 @@ def run_fetch_episode(args: argparse.Namespace) -> int:
     return 0
 
 
+_SUPPORTED_SUBTITLE_LOCALES = frozenset({"ja-JP", "ko-KR"})
+
+
+def _normalize_locale(value: str) -> str:
+    text = str(value or "").strip()
+    if text not in _SUPPORTED_SUBTITLE_LOCALES:
+        raise HubError(f"不支持的字幕语种目录: {value}")
+    return text
+
+
+def run_fetch_clean_episode(args: argparse.Namespace) -> int:
+    """Read-only download of one clean (subtitle-free) episode directly from source bucket."""
+    drama_id = normalize_drama_id(args.drama_id)
+    label = episode_label(args.episode)
+    dest = Path(args.dest)
+    hub = MaterialHub(dry_run=True)
+    source_key = f"{SOURCE_PREFIX}/{drama_id}/video/{label}.mp4"
+    if not hub.oss.exists(source_key, source=True):
+        raise HubError(f"{label} 无字幕原片不存在")
+    hub.oss.download(source_key, dest, source=True)
+    return 0
+
+
+def run_fetch_subtitle(args: argparse.Namespace) -> int:
+    """Read-only download of one SRT subtitle directly from source bucket (single atomic GET)."""
+    drama_id = normalize_drama_id(args.drama_id)
+    locale = _normalize_locale(args.locale)
+    label = episode_label(args.episode)
+    dest = Path(args.dest)
+    hub = MaterialHub(dry_run=True)
+    source_key = f"{SOURCE_PREFIX}/{drama_id}/subtitle/{locale}/{label}.srt"
+    meta = hub.oss.download_small(source_key, dest, source=True)
+    if meta is None:
+        raise HubError(f"{label} 缺少 {locale} 字幕文件")
+    print(json.dumps({"status": "ok", "key": source_key, "etag": meta["etag"], "bytes": meta["bytes"]}))
+    return 0
+
+
+def run_head_subtitle(args: argparse.Namespace) -> int:
+    """Read-only HEAD check for one SRT subtitle object in source bucket."""
+    drama_id = normalize_drama_id(args.drama_id)
+    locale = _normalize_locale(args.locale)
+    label = episode_label(args.episode)
+    hub = MaterialHub(dry_run=True)
+    source_key = f"{SOURCE_PREFIX}/{drama_id}/subtitle/{locale}/{label}.srt"
+    meta = hub.oss.head_meta(source_key, source=True)
+    if meta is None:
+        raise HubError(f"{label} 缺少 {locale} 字幕文件")
+    print(json.dumps({"status": "ok", "key": source_key, "etag": meta["etag"], "bytes": meta["bytes"]}))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="同步短剧完整物料到 OSS 与本地 auto-cut"
@@ -2483,6 +2580,31 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_parser.add_argument("drama_id")
     fetch_parser.add_argument("episode")
     fetch_parser.add_argument("dest")
+
+    clean_parser = subparsers.add_parser(
+        "fetch-clean-episode",
+        help="从源桶只读下载一集无字幕原片到指定路径",
+    )
+    clean_parser.add_argument("drama_id")
+    clean_parser.add_argument("episode")
+    clean_parser.add_argument("dest")
+
+    subtitle_parser = subparsers.add_parser(
+        "fetch-subtitle",
+        help="从源桶只读下载一集指定语种字幕文件到指定路径",
+    )
+    subtitle_parser.add_argument("drama_id")
+    subtitle_parser.add_argument("locale")
+    subtitle_parser.add_argument("episode")
+    subtitle_parser.add_argument("dest")
+
+    head_sub_parser = subparsers.add_parser(
+        "head-subtitle",
+        help="只读检查源桶字幕对象元数据（ETag 与大小）",
+    )
+    head_sub_parser.add_argument("drama_id")
+    head_sub_parser.add_argument("locale")
+    head_sub_parser.add_argument("episode")
     return parser
 
 
@@ -2503,6 +2625,12 @@ def main() -> int:
             code = run_automatic(args, cron=True)
         elif args.command == "fetch-episode":
             code = run_fetch_episode(args)
+        elif args.command == "fetch-clean-episode":
+            code = run_fetch_clean_episode(args)
+        elif args.command == "fetch-subtitle":
+            code = run_fetch_subtitle(args)
+        elif args.command == "head-subtitle":
+            code = run_head_subtitle(args)
         else:
             parser.error(f"未知命令: {args.command}")
             return 1

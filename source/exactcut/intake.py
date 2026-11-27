@@ -617,9 +617,15 @@ def model_validation_issues(exc):
 
 
 def validate_draft(draft, source='', *, validation_issues=None):
+    from .dialogue_subtitles import normalize_language
     errors, requests = [], []
     brand, brand_errors = parse_brand(draft)
     errors.extend(brand_errors)
+    try:
+        subtitle_language = normalize_language(draft.get('subtitle_language'))
+    except ValueError as exc:
+        errors.append(str(exc))
+        subtitle_language = 'en'
     drama_id = str(draft.get('drama_id', '')).strip().strip('#')
     if not re.fullmatch(r'\d{6}', drama_id) or not 101050 <= int(drama_id) <= 999999:
         errors.append('剧 ID 必须为 101050～999999 范围内的六位数字')
@@ -658,7 +664,8 @@ def validate_draft(draft, source='', *, validation_issues=None):
             clips = row.get('clips')
             if isinstance(clips, list) and any(isinstance(clip, dict) and clip.get('time_format') for clip in clips):
                 from .source_frames import resolve_frame_clips
-                row = resolve_frame_clips(row, drama_id, Path(source).parent if source else None)
+                row = resolve_frame_clips(row, drama_id, Path(source).parent if source else None,
+                                          language=subtitle_language)
             structured_timeline = _structured_timeline(row)
             timeline = [] if structured_timeline is None else structured_timeline
             raw_timeline = str(row.get('timeline_text', '')) if structured_timeline is None else ''
@@ -686,18 +693,24 @@ def validate_draft(draft, source='', *, validation_issues=None):
                 raise ValueError('；'.join(problems))
             for item in timeline:
                 if item.segment_caption:
-                    caption_image(item.segment_caption.text, 1080, 1920)
+                    caption_image(item.segment_caption.text, 1080, 1920, language=subtitle_language)
             hook_options = HookOptions.model_validate(row.get('hook_options') or {})
             validate_hook_layout(str(row.get('hook_text', '')), font=hook_options.font,
-                                 font_size=hook_options.font_size, style=hook_options.style)
+                                 font_size=hook_options.font_size, style=hook_options.style,
+                                 language=subtitle_language)
             seq = int(row.get('seq', i))
             if not str(draft.get('author', '')).strip():
                 continue  # Report missing director once, while still checking every timeline.
-            filename = build_material_filename(business_date, str(draft.get('material_type') or 'typezxraw'), str(draft.get('author', '')), 'agent', seq, drama_id)
+            filename = build_material_filename(
+                business_date, str(draft.get('material_type') or 'typezxraw'),
+                str(draft.get('author', '')), 'agent', seq, drama_id,
+                subtitle_language=subtitle_language,
+            )
             requests.append(CutRequest(request_id=request_id, seq=seq, output_filename=filename, timeline=timeline,
                                        hook_options=row.get('hook_options') or {},
                                        ending=row.get('ending') or (row.get('composition') or {}).get('ending') or None,
                                        brand_overlay=brand,
+                                       subtitle_language=subtitle_language,
                                        **{k: str(row.get(k, '')) for k in ('title_cn', 'hook_text', 'structure', 'notes')}))
         except ModelValidationError as exc:
             for issue in model_validation_issues(exc):
@@ -710,7 +723,7 @@ def validate_draft(draft, source='', *, validation_issues=None):
         manifest = BatchManifest(drama_id=drama_id, drama_title=draft.get('drama_title', ''), business_date=business_date,
                                  author=draft['author'], creator2='agent',
                                  material_type=draft.get('material_type') or 'typezxraw', source_workbook=source,
-                                 brand_overlay=brand, requests=requests)
+                                 brand_overlay=brand, subtitle_language=subtitle_language, requests=requests)
         return manifest, []
     except ModelValidationError as exc:
         return None, [issue['message'] for issue in model_validation_issues(exc)]
@@ -751,13 +764,15 @@ def timing_explanation(manifest, project_dir=None, *, wait=True):
     """Explain the parsed timeline without guessing unknown episode endings."""
     if manifest is None:
         return []
+    manifest_lang = getattr(manifest, 'subtitle_language', None)
     result = []
     for request in manifest.requests:
         timeline=[item.model_dump(mode='json') for item in request.timeline]
         states=[{} for item in timeline]
         if project_dir is not None:
             from .timing_review import local_timeline
-            timeline,states=local_timeline(project_dir,timeline,wait=wait)
+            lang = manifest_lang or getattr(request, 'subtitle_language', 'en')
+            timeline,states=local_timeline(project_dir,timeline,wait=wait,language=lang)
         segments, known, pending = [], 0, 0
         for index, (item,state) in enumerate(zip(timeline,states), 1):
             duration = (item['end_ms'] - item['start_ms'] if item['end_ms'] is not None else None) if item['type'] == 'episode' else item['duration_ms']

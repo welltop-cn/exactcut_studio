@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import threading
 import time
-from .media import resolve_episode_video, run_checked
+from .media import resolve_source_video, run_checked
 from .runtime import protect_path
 
 _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='source-duration')
@@ -49,7 +49,7 @@ def source_duration(path, *, wait=True):
     return item[0].result() if item[0].done() else None
 
 
-def local_timeline(project, timeline, *, wait=True):
+def local_timeline(project, timeline, *, wait=True, language='en'):
     resolved, states, durations = [], [], {}
     for index, original in enumerate(timeline,1):
         item = dict(original);state={'source_status':'ready','error':''}
@@ -57,7 +57,7 @@ def local_timeline(project, timeline, *, wait=True):
             episode=item['episode']
             try:
                 if episode not in durations:
-                    path=resolve_episode_video(project,episode)
+                    path=resolve_source_video(project,episode,language=language)
                     durations[episode]=source_duration(path,wait=wait)
                 end=durations[episode]
                 state['source_status']='checking' if end is None else 'ready'
@@ -72,8 +72,10 @@ def local_timeline(project, timeline, *, wait=True):
             except FileNotFoundError:
                 state['source_status']='missing'
             except (ValueError,RuntimeError,OSError) as exc:
-                from .errors import ValidationError
-                if isinstance(exc,ValidationError) and '缺少正片' in str(exc):
+                from .errors import MissingSourceError, ValidationError
+                if isinstance(exc,MissingSourceError) or (
+                    isinstance(exc,ValidationError) and ('缺少正片' in str(exc) or '缺少无字幕' in str(exc))
+                ):
                     state['source_status']='missing'
                 else:
                     state.update(source_status='invalid',error=f'片段 {index}：{str(exc)[:200]}')

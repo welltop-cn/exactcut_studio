@@ -163,6 +163,11 @@ def _expand_episode_item(project_dir: Path, item: dict[str, Any]) -> list[dict[s
 
 
 def editorial_preflight(project_dir: Path, request: Any, config: dict[str, Any], report_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from .dialogue_subtitles import normalize_language, uses_clean_source
+    from .media import resolve_source_video
+    raw_language = getattr(request, "subtitle_language", "en")
+    language = normalize_language(raw_language if isinstance(raw_language, str) else "en")
+    clean = uses_clean_source(language)
     state = config["safety"]
     client = _gemini_client()
     expanded: list[dict[str, Any]] = []
@@ -176,7 +181,7 @@ def editorial_preflight(project_dir: Path, request: Any, config: dict[str, Any],
     source_fingerprint = []
     for item in expanded:
         if item["type"] == "episode":
-            source = resolve_episode_video(project_dir, item["episode"])
+            source = resolve_source_video(project_dir, item["episode"], language=language) if clean else resolve_episode_video(project_dir, item["episode"])
             source_fingerprint.append([str(source), file_sha256(source), item["start_ms"], item["end_ms"], item["shot_id"]])
     fingerprint = json_sha256({"policy": policy, "source": source_fingerprint})
     if report_path.exists():
@@ -194,7 +199,7 @@ def editorial_preflight(project_dir: Path, request: Any, config: dict[str, Any],
         if item["type"] != "episode":
             safe_timeline.append(item)
             continue
-        source = resolve_episode_video(project_dir, item["episode"])
+        source = resolve_source_video(project_dir, item["episode"], language=language) if clean else resolve_episode_video(project_dir, item["episode"])
         start, end = int(item["start_ms"]), int(item["end_ms"])
         timestamps = [round(start + (end - start) * ratio) for ratio in (0.05, 0.5, 0.95)]
         if samples > 3:

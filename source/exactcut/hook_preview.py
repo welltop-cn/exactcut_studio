@@ -15,6 +15,8 @@ from . import diagnostics as diag
 def compute(project: Path, request, work: Path):
     if not request.hook_text.strip():
         raise ValidationError('这条素材没有 Hook，无需生成 Hook 预览')
+    from .dialogue_subtitles import normalize_language
+    language = normalize_language(getattr(request, 'subtitle_language', 'en'))
     cache = work/'cache'
     # Read existing complete cache records; new results stay private until revision/access are rechecked.
     for directory in ('hook-emphasis','hook-placement'):
@@ -29,21 +31,21 @@ def compute(project: Path, request, work: Path):
     config = load_config()['render']
     frames, sources, missing = [], [], False
     try:
-        sources = source_fingerprints(project,timeline)
+        sources = source_fingerprints(project,timeline,language=language)
     except ValidationError:
         missing = True
     from .timing_review import local_timeline
-    timeline,states=local_timeline(project,timeline)
+    timeline,states=local_timeline(project,timeline,language=language)
     if any(s['error'] for s in states):raise ValidationError('；'.join(s['error'] for s in states if s['error']))
     missing=missing or any(s['source_status']!='ready' for s in states)
     total = None if any(i['type']=='episode' and i['end_ms'] is None for i in timeline) else sum(
         i['end_ms']-i['start_ms'] if i['type']=='episode' else i['duration_ms'] for i in timeline)
     visible=hook_duration(request.hook_text,request.hook_options,total)
     with diag.span('hook_preview.sampling', visible_ms=visible):
-        frames,coverage=sample_timeline_frames(project,timeline,work,visible,width=config['width'],height=config['height'])
+        frames,coverage=sample_timeline_frames(project,timeline,work,visible,width=config['width'],height=config['height'],language=language)
     with diag.span('hook_preview.presentation', frame_count=len(frames), position=request.hook_options.position):
         overlay, decision = presentation(request.hook_text,emphasis,request.hook_options,frames,work,
-                                        cache/'hook-placement',config['width'],config['height'])
+                                        cache/'hook-placement',config['width'],config['height'],language=language)
     from .brand_overlay import render as render_brand, active as brand_active
     brand_png, floor = (None, 0)
     if brand_active(getattr(request, 'brand_overlay', None)):
@@ -58,7 +60,7 @@ def compute(project: Path, request, work: Path):
             if not brand.title_asset:
                 brand = brand.model_copy(update={'title_asset': extract(brand.title_drama_id)})
             request = request.model_copy(update={'brand_overlay': brand})
-        brand_png, floor = render_brand(request.brand_overlay, config['width'], config['height'], work/'brand.png')
+        brand_png, floor = render_brand(request.brand_overlay, config['width'], config['height'], work/'brand.png', language=language)
     decision.update(duration_ms=visible,sampling=coverage)
     # Only an all-sources-available preview can be reused as the final, approved placement.
     doc = {'identity':preview_identity(request,timeline,sources),'shot_indexes':shot_index_identity(project,timeline),
@@ -90,8 +92,11 @@ def request_fingerprint(request):
 
 def source_identity(project,request):
     """Cheap receipt invalidation; compute still hashes sources and validates placement caches."""
-    from .media import resolve_episode_video
+    from .dialogue_subtitles import normalize_language, uses_clean_source
+    from .media import resolve_episode_subtitle, resolve_source_video
     from .runtime import protect_path
+    language = normalize_language(getattr(request, 'subtitle_language', 'en'))
+    clean = uses_clean_source(language)
     def identity(path):
         protect_path(path)
         try:
@@ -100,9 +105,14 @@ def source_identity(project,request):
         except FileNotFoundError:return None
     sources=[]
     for episode in sorted({item.episode for item in request.timeline if item.type=='episode'}):
-        try:source=identity(resolve_episode_video(project,episode))
+        try:source=identity(resolve_source_video(project,episode,language=language))
         except ValidationError:source=None
-        sources.append([episode,source,identity(project/'data/episodes'/f'{episode}.video.json')])
+        entry = [episode,source,identity(project/'data/episodes'/f'{episode}.video.json')]
+        if clean:
+            try:subtitle=identity(resolve_episode_subtitle(project,episode,language=language))
+            except ValidationError:subtitle=None
+            entry.append(subtitle)
+        sources.append(entry)
     return json_sha256(sources)
 
 
@@ -181,7 +191,8 @@ def bind_confirmed_previews(path, project, requests):
         if not matching: continue
         try:
             source = source_identity(project, request)
-            timeline, states = local_timeline(project, [i.model_dump(mode='json') for i in request.timeline])
+            language = getattr(request, 'subtitle_language', 'en')
+            timeline, states = local_timeline(project, [i.model_dump(mode='json') for i in request.timeline], language=language)
             if any(s['error'] or s['source_status'] != 'ready' for s in states): continue
             for job in sorted(matching, key=lambda row: row['completed_at'], reverse=True):
                 key = job['result'].get('preview_key')

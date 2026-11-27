@@ -86,6 +86,11 @@ def manual_emphasis(text: str) -> dict | None:
             'reason': '采用编导手工标记的重点'}
 
 
+def _cjk_char_mode(clean: str) -> bool:
+    from .fonts import has_cjk_or_kana
+    return has_cjk_or_kana(clean) and len(clean.split()) <= 2
+
+
 def grounded_analysis(text: str, value: dict) -> dict:
     analysis = Analysis.model_validate(value)
     clean = plain_hook(text)
@@ -109,11 +114,16 @@ def grounded_analysis(text: str, value: dict) -> dict:
     words = clean.split()
     highlighted_words = sum(len(span['phrase'].split()) for span in spans)
     highlighted_chars = sum(span['end'] - span['start'] for span in spans)
-    short_core_word = len(words) <= 4 and highlighted_words == 1 and highlighted_chars <= len(clean) * 0.65
-    if spans and not short_core_word and (
-        highlighted_words > max(1, math.ceil(len(words) * 0.4)) or highlighted_chars > len(clean) * 0.4
-    ):
-        raise ValidationError('AI Hook 强调范围过大，请重试；未把整句变色')
+    if _cjk_char_mode(clean):
+        short_cjk = len(clean) <= 12 and len(spans) == 1 and highlighted_chars <= len(clean) * 0.65
+        if spans and not short_cjk and highlighted_chars > len(clean) * 0.4:
+            raise ValidationError('AI Hook 强调范围过大，请重试；未把整句变色')
+    else:
+        short_core_word = len(words) <= 4 and highlighted_words == 1 and highlighted_chars <= len(clean) * 0.65
+        if spans and not short_core_word and (
+            highlighted_words > max(1, math.ceil(len(words) * 0.4)) or highlighted_chars > len(clean) * 0.4
+        ):
+            raise ValidationError('AI Hook 强调范围过大，请重试；未把整句变色')
     return {'version': VERSION, 'source': 'ai_semantic', 'text': clean, 'style': analysis.style,
             'highlights': sorted(spans, key=lambda span: span['start']), 'reason': analysis.reason}
 
@@ -165,21 +175,35 @@ def retry_ai(operation):
 
 def _request_analysis(clean: str, model: str, correction: str | None = None) -> dict:
     words = len(clean.split())
-    limits = {'max_phrases':2, 'max_words':max(1,math.ceil(words*.4)),
-              'max_characters':math.floor(len(clean)*.4)}
-    if words <= 4:
-        limits.update(max_phrases=1,max_words=1,max_characters=math.floor(len(clean)*.65))
+    cjk_mode = _cjk_char_mode(clean)
+    if cjk_mode:
+        limits = {'max_phrases': 1 if len(clean) <= 12 else 2,
+                  'max_characters': math.floor(len(clean) * (0.65 if len(clean) <= 12 else 0.4))}
+    else:
+        limits = {'max_phrases':2, 'max_words':max(1,math.ceil(words*.4)),
+                  'max_characters':math.floor(len(clean)*.4)}
+        if words <= 4:
+            limits.update(max_phrases=1,max_words=1,max_characters=math.floor(len(clean)*.65))
     instructions = SYSTEM
+    if cjk_mode:
+        instructions += '\n输入为无空格分词的日文或中文文案：按语义核心短语选择，无需空格分词，严格遵守 max_characters 字符预算。'
     if correction:
         instructions += '\n上次结果未通过校验：'+correction+'。重新选择更短、逐字匹配的核心词，不修改原文；不得超出预算。'
     return responses_json(instructions, json.dumps({'text':clean,'highlight_limits':limits}, ensure_ascii=False),
                           Analysis.model_json_schema(), 'hook_emphasis', model)
 
 
-def analyze_grounded(clean: str, model: str, *, progress_path: Path | None = None):
-    from .stage_results import ResourceDeferred
+def _emphasis_identity(clean: str, model: str) -> dict:
     identity = {'version': VERSION, 'text': clean, 'model': model,
                 'prompt_sha256': hashlib.sha256(SYSTEM.encode()).hexdigest()}
+    if _cjk_char_mode(clean):
+        identity['cjk_char_mode'] = True
+    return identity
+
+
+def analyze_grounded(clean: str, model: str, *, progress_path: Path | None = None):
+    from .stage_results import ResourceDeferred
+    identity = _emphasis_identity(clean, model)
     correction = None
     first_attempt = 0
     if progress_path is not None and progress_path.exists():
@@ -244,7 +268,7 @@ def resolve_emphasis(text: str, cache_dir: Path) -> dict:
     load_env_file(project_env_file())
     model = ai_model()
     clean = plain_hook(text)
-    identity = {'version': VERSION, 'text': clean, 'model': model, 'prompt_sha256': hashlib.sha256(SYSTEM.encode()).hexdigest()}
+    identity = _emphasis_identity(clean, model)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f'{digest}.json'

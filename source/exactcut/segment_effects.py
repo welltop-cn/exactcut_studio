@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from .errors import ValidationError
-from .fonts import font_path, load_font
+from .fonts import font_for_text, font_path, font_sha256, load_font
 from .media import ffprobe, run_checked
 from .util import file_sha256, json_sha256
 
@@ -68,11 +68,13 @@ def effect_plan(timeline, lengths, fps):
             'segment_frames': list(lengths), 'captions': captions, 'flashes': flashes}
 
 
-def caption_image(text, width, height):
-    """Fixed plain caption, up to three lines, measured with the bundled CJK font."""
+def caption_image(text, width, height, *, language='en'):
+    """Fixed plain caption, up to three lines, measured with a coverage-verified bundled font."""
     size = max(8, round(width * 72 / 1080))
     stroke = max(1, round(width * .002))
-    font = load_font(font_path('title_card'), size)
+    font_file = (font_path('title_card') if str(language or 'en').strip().lower() == 'en'
+                 else font_for_text(text, language=language, default_profile='title_card', strict=True))
+    font = load_font(font_file, size)
     image = Image.new('RGBA', (width, height))
     draw = ImageDraw.Draw(image)
     lines = text.split('\n')
@@ -91,7 +93,7 @@ def caption_image(text, width, height):
     return image
 
 
-def apply_effects(source, output, render, work, plan, *, hook=None, hook_end=0, hook_fade=0, brand=None):
+def apply_effects(source, output, render, work, plan, *, hook=None, hook_end=0, hook_fade=0, brand=None, language='en'):
     fps = Fraction(str(render['fps']))
     width, height = int(render['width']), int(render['height'])
     command = ['ffmpeg', '-y', '-v', 'error', '-i', str(source)]
@@ -123,8 +125,13 @@ def apply_effects(source, output, render, work, plan, *, hook=None, hook_end=0, 
     if hook:
         with Image.open(hook) as image:
             hook_box = image.getbbox()
+    lang = str(language or 'en').strip().lower()
+    used_caption_fonts = set()
     for index, caption in enumerate(plan['captions']):
-        image = caption_image(caption['text'], width, height)
+        caption_font = (font_path('title_card') if lang == 'en'
+                        else font_for_text(caption['text'], language=lang, default_profile='title_card', strict=True))
+        used_caption_fonts.add(font_sha256(caption_font))
+        image = caption_image(caption['text'], width, height, language=lang)
         box = image.getbbox()
         if hook_box and box and caption['start_frame'] < round(hook_end * fps):
             if max(box[0], hook_box[0]) < min(box[2], hook_box[2]) and max(box[1], hook_box[1]) < min(box[3], hook_box[3]):
@@ -145,6 +152,12 @@ def apply_effects(source, output, render, work, plan, *, hook=None, hook_end=0, 
     if video_frames(output, render['fps']) != plan['total_frames']:
         raise ValidationError('字幕/闪白合成后帧数变化，未生成成片')
     plan['warnings'] = warnings
-    plan['identity'] = json_sha256({'plan': {k: v for k, v in plan.items() if k != 'identity'},
-                                    'base_sha256': file_sha256(source), 'render': render,
-                                    'font_sha256': file_sha256(Path(font_path('title_card')))})
+    default_font_digest = file_sha256(Path(font_path('title_card')))
+    identity_payload = {'plan': {k: v for k, v in plan.items() if k != 'identity'},
+                        'base_sha256': file_sha256(source), 'render': render,
+                        'font_sha256': default_font_digest}
+    if language != 'en' or (used_caption_fonts and used_caption_fonts != {default_font_digest}):
+        identity_payload['caption_fonts'] = sorted(used_caption_fonts)
+        if language != 'en':
+            identity_payload['subtitle_language'] = language
+    plan['identity'] = json_sha256(identity_payload)

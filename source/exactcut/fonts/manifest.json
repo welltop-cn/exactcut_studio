@@ -8,7 +8,9 @@
     "raw_conflict": "DejaVuSans-Bold.ttf",
     "emotional_diary": "DejaVuSans-Bold.ttf",
     "ceo_luxury": "DejaVuSerif-Bold.ttf",
-    "title_card": "NotoSansSC-Bold.ttf"
+    "title_card": "NotoSansSC-Bold.ttf",
+    "jp": "NotoSansJP-Bold.otf",
+    "kr": "NotoSansKR-Bold.otf"
   },
   "files": {
     "DejaVuSans-Bold.ttf": {
@@ -29,6 +31,16 @@
     "NotoSansSC-Bold.ttf": {
       "file": "NotoSansSC-Bold.ttf",
       "sha256": "5d05345f9128c81915d641e0dcbb4e2fdb2ab24baa1e8de0df194423185d8500",
+      "license": "OFL-NOTO.txt"
+    },
+    "NotoSansJP-Bold.otf": {
+      "file": "NotoSansJP-Bold.otf",
+      "sha256": "1b0edfb500b73a4fa8a4fcaae1bbbd403994e08e73e3e0da37e70d3853f42c5f",
+      "license": "OFL-NOTO.txt"
+    },
+    "NotoSansKR-Bold.otf": {
+      "file": "NotoSansKR-Bold.otf",
+      "sha256": "5a6ceb287ed2fc6cfc6213144ebea68cbd94b20fc9eb873d8486493bf02d9bda",
       "license": "OFL-NOTO.txt"
     }
   }

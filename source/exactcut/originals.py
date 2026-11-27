@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -16,8 +18,12 @@ CONTENT_ROOT = 'assets'
 SOURCE_ROOT = 'tb/tbl5wK7ykMP9ZNKb'
 SOURCE_BUCKET_DEFAULT = 'aigc-us02'
 LINK_SECONDS = 900
+SUBTITLE_LANG_CACHE_TTL = 60.0
 FILE_NAME = re.compile(r'^EP0*([1-9]\d{0,2})\.mp4$', re.IGNORECASE)
+SRT_NAME = re.compile(r'^EP0*([1-9]\d{0,2})\.srt$', re.IGNORECASE)
 EPISODE_LABEL = re.compile(r'EP\s*0*([1-9]\d{0,2})', re.IGNORECASE)
+_SUBTITLE_LANG_LOCK = threading.Lock()
+_SUBTITLE_LANG_CACHE: dict[str, tuple[float, dict]] = {}
 _CREDENTIALS = (
     'ALIYUN_OSS_ACCESS_KEY_ID', 'ALIYUN_OSS_ACCESS_KEY_SECRET', 'ALIYUN_SECURITY_TOKEN',
     'ALIYUN_OSS_ENDPOINT', 'ALIYUN_OSS_BUCKET', 'ALIYUN_OSS_SOURCE_BUCKET',
@@ -400,3 +406,212 @@ class OssPair:
 
 def connect():
     return OssPair(credentials())
+
+
+def _srt_episode_number(name):
+    match = SRT_NAME.fullmatch(name.rsplit('/', 1)[-1])
+    if not match:
+        return None
+    number = int(match.group(1))
+    return number if number <= 500 else None
+
+
+def _oss_source_credentials():
+    keys = (
+        'ALIYUN_OSS_ACCESS_KEY_ID', 'ALIYUN_OSS_ACCESS_KEY_SECRET',
+        'ALIYUN_SECURITY_TOKEN', 'ALIYUN_OSS_ENDPOINT', 'ALIYUN_OSS_SOURCE_BUCKET',
+    )
+    values = {key: os.environ.get(key, '').strip() for key in keys}
+    if environment() == 'development':
+        paths = []
+        dev_env = os.environ.get('EXACTCUT_DEV_FETCH_ENV', '').strip()
+        if dev_env:
+            paths.append(dev_env)
+        paths.append(CODE_ROOT / '.env')
+        for path in paths:
+            parsed = _parse_env(path)
+            for key in keys:
+                if not values.get(key) and parsed.get(key):
+                    values[key] = parsed[key]
+    if not values.get('ALIYUN_OSS_SOURCE_BUCKET'):
+        values['ALIYUN_OSS_SOURCE_BUCKET'] = SOURCE_BUCKET_DEFAULT
+    required = ('ALIYUN_OSS_ACCESS_KEY_ID', 'ALIYUN_OSS_ACCESS_KEY_SECRET', 'ALIYUN_OSS_ENDPOINT')
+    if any(not values.get(key) for key in required):
+        raise OriginalsUnavailable(503, '阿里云字幕查询配置缺失')
+    endpoint = values['ALIYUN_OSS_ENDPOINT']
+    if '://' not in endpoint:
+        endpoint = 'https://' + endpoint
+    values['ALIYUN_OSS_ENDPOINT'] = endpoint
+    return values
+
+
+class _SourceBucketReader:
+    """Read-only source-bucket prefix lister for subtitle availability checks."""
+
+    def __init__(self, values):
+        import oss2
+        token = values.get('ALIYUN_SECURITY_TOKEN') or ''
+        auth = (oss2.StsAuth(values['ALIYUN_OSS_ACCESS_KEY_ID'], values['ALIYUN_OSS_ACCESS_KEY_SECRET'], token)
+                if token else oss2.Auth(values['ALIYUN_OSS_ACCESS_KEY_ID'], values['ALIYUN_OSS_ACCESS_KEY_SECRET']))
+        self.bucket = oss2.Bucket(auth, values['ALIYUN_OSS_ENDPOINT'], values['ALIYUN_OSS_SOURCE_BUCKET'], connect_timeout=15)
+        self.bucket.session.session.trust_env = False
+
+    def keys(self, role, prefix):
+        import oss2
+        if role != 'source':
+            raise ValueError(f'Unsupported bucket role: {role}')
+        try:
+            found = []
+            for item in oss2.ObjectIterator(self.bucket, prefix=prefix, max_keys=1000):
+                if not item.key.endswith('/'):
+                    found.append((item.key, int(item.size)))
+            return found
+        except Exception as exc:
+            raise OriginalsUnavailable(503, '阿里云字幕目录暂时读不到') from exc
+
+
+def _safe_dir_episodes(base: Path, directory: Path, pattern: str, matcher) -> set[int]:
+    cursor = directory
+    while cursor != base:
+        if cursor.is_symlink():
+            return set()
+        cursor = cursor.parent
+    protect_path(directory)
+    if not directory.is_dir():
+        return set()
+    found: set[int] = set()
+    for path in directory.glob(pattern):
+        number = matcher(path.name)
+        if number is None:
+            continue
+        if not path.is_symlink() and path.is_file() and path.stat().st_size > 0:
+            found.add(number)
+    return found
+
+
+def _local_clean_and_subtitles(drama_id: str) -> tuple[set[int], dict[str, set[int]]]:
+    base = source_root()
+    clean = _safe_dir_episodes(base, base / drama_id / 'clean', 'EP*.mp4', _episode_number)
+    subs = {
+        'ja': _safe_dir_episodes(base, base / drama_id / 'subtitles' / 'ja-JP', 'EP*.srt', _srt_episode_number),
+        'ko': _safe_dir_episodes(base, base / drama_id / 'subtitles' / 'ko-KR', 'EP*.srt', _srt_episode_number),
+    }
+    return clean, subs
+
+
+def clear_subtitle_language_cache() -> None:
+    with _SUBTITLE_LANG_LOCK:
+        _SUBTITLE_LANG_CACHE.clear()
+
+
+SUBTITLE_LANG_REFRESH_MIN_INTERVAL = 5.0
+
+
+def subtitle_languages(drama_id: str, *, store=None, refresh: bool = False) -> dict:
+    """Return available subtitle languages (en/ja/ko) for a drama from OSS and/or local cache.
+
+    A localized language (ja/ko) is considered available ONLY when there is at least one
+    episode having BOTH clean video AND that language's SRT (non-empty episode intersection).
+    """
+    import copy
+    check_drama(drama_id)
+    local_clean, local_subs = _local_clean_and_subtitles(drama_id)
+    fetch_enabled = os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') == '1'
+
+    def _lang_entry(code: str, label: str, clean_eps: set[int], sub_eps: set[int], *, scope_prefix: str = '该剧') -> dict:
+        paired = clean_eps & sub_eps
+        avail = bool(paired)
+        if avail:
+            reason = ''
+        elif not clean_eps:
+            reason = f'{scope_prefix}暂无无字幕原片'
+        elif not sub_eps:
+            reason = f'{scope_prefix}暂无{label}字幕'
+        else:
+            reason = f'{scope_prefix}无字幕原片与{label}字幕集号不匹配'
+        return {
+            'code': code,
+            'label': label,
+            'available': avail,
+            'clean_count': len(clean_eps),
+            'subtitle_count': len(paired),
+            'raw_subtitle_count': len(sub_eps),
+            'paired_count': len(paired),
+            'reason': reason,
+        }
+
+    if store is None and not fetch_enabled:
+        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
+        for code, label in (('ja', '日语'), ('ko', '韩语')):
+            languages.append(_lang_entry(code, label, local_clean, local_subs[code], scope_prefix='本地'))
+        return {
+            'drama_id': drama_id,
+            'checked': True,
+            'source': 'local',
+            'clean_count': len(local_clean),
+            'languages': languages,
+        }
+
+    now = time.monotonic()
+    if store is None:
+        with _SUBTITLE_LANG_LOCK:
+            cached = _SUBTITLE_LANG_CACHE.get(drama_id)
+            if cached:
+                age = now - cached[0]
+                if (not refresh and age < SUBTITLE_LANG_CACHE_TTL) or (refresh and age < SUBTITLE_LANG_REFRESH_MIN_INTERVAL):
+                    return copy.deepcopy(cached[1])
+
+    try:
+        try:
+            reader = store or _SourceBucketReader(_oss_source_credentials())
+        except OriginalsUnavailable:
+            raise
+        except Exception as exc:
+            raise OriginalsUnavailable(503, '阿里云字幕目录暂时读不到') from exc
+        clean_items = reader.keys('source', f'{SOURCE_ROOT}/{drama_id}/video/')
+        oss_clean = {n for key, size in clean_items if size > 0 and (n := _episode_number(key)) is not None}
+        clean_all = oss_clean | local_clean
+        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
+        for code, locale, label in (('ja', 'ja-JP', '日语'), ('ko', 'ko-KR', '韩语')):
+            sub_items = reader.keys('source', f'{SOURCE_ROOT}/{drama_id}/subtitle/{locale}/')
+            oss_subs = {n for key, size in sub_items if size > 0 and (n := _srt_episode_number(key)) is not None}
+            sub_all = oss_subs | local_subs[code]
+            entry = _lang_entry(code, label, clean_all, sub_all, scope_prefix='该剧')
+            entry['oss_paired_count'] = len(oss_clean & oss_subs)
+            entry['local_paired_count'] = len(local_clean & local_subs[code])
+            languages.append(entry)
+        result = {
+            'drama_id': drama_id,
+            'checked': True,
+            'source': 'oss',
+            'clean_count': len(clean_all),
+            'oss_clean_count': len(oss_clean),
+            'local_clean_count': len(local_clean),
+            'languages': languages,
+        }
+        if store is None:
+            with _SUBTITLE_LANG_LOCK:
+                if len(_SUBTITLE_LANG_CACHE) >= 256:
+                    _SUBTITLE_LANG_CACHE.clear()
+                _SUBTITLE_LANG_CACHE[drama_id] = (now, copy.deepcopy(result))
+        return result
+    except OriginalsUnavailable as exc:
+        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
+        for code, label in (('ja', '日语'), ('ko', '韩语')):
+            local_paired = local_clean & local_subs[code]
+            local_ready = bool(local_paired)
+            languages.append({
+                'code': code, 'label': label,
+                'available': True if local_ready else None,
+                'clean_count': len(local_clean), 'subtitle_count': len(local_paired),
+                'raw_subtitle_count': len(local_subs[code]), 'paired_count': len(local_paired),
+                'reason': '' if local_ready else str(exc),
+            })
+        return {
+            'drama_id': drama_id,
+            'checked': False,
+            'source': 'unavailable',
+            'clean_count': len(local_clean),
+            'notice': str(exc),
+            'languages': languages,
+        }

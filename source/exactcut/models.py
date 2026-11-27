@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 from .hook_options import HookOptions
 from .hook_emphasis import plain_hook
 from .ending import EndingOptions
 from .brand_overlay import BrandOverlay
+from .dialogue_subtitles import SubtitleLanguage
 
 
 class SegmentCaption(BaseModel):
@@ -74,11 +75,19 @@ class CutRequest(BaseModel):
     hook_options: HookOptions = Field(default_factory=HookOptions)
     ending: EndingOptions | None = None
     brand_overlay: BrandOverlay = Field(default_factory=BrandOverlay)
+    subtitle_language: SubtitleLanguage = "en"
     structure: str = "顺叙"
     notes: str = ""
     seq: int = Field(gt=0)
     output_filename: str
     timeline: list[TimelineItem]
+
+    @model_serializer(mode='wrap')
+    def serialize_without_default_language(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get('subtitle_language') == 'en':
+            data.pop('subtitle_language', None)
+        return data
 
     @model_validator(mode='after')
     def validate_manual_hook(self):
@@ -115,7 +124,27 @@ class BatchManifest(BaseModel):
     material_type: str = "typezxraw"
     source_workbook: str
     brand_overlay: BrandOverlay = Field(default_factory=BrandOverlay)
+    subtitle_language: SubtitleLanguage = "en"
     requests: list[CutRequest]
+
+    @model_serializer(mode='wrap')
+    def serialize_without_default_language(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get('subtitle_language') == 'en':
+            data.pop('subtitle_language', None)
+        return data
+
+    @model_validator(mode='after')
+    def align_request_subtitle_language(self) -> "BatchManifest":
+        for index, request in enumerate(self.requests):
+            if 'subtitle_language' not in request.model_fields_set:
+                if request.subtitle_language != self.subtitle_language:
+                    self.requests[index] = request.model_copy(
+                        update={'subtitle_language': self.subtitle_language}
+                    )
+            elif request.subtitle_language != self.subtitle_language:
+                raise ValueError('素材字幕语言与项目设置不一致')
+        return self
 
     @field_validator("drama_id")
     @classmethod

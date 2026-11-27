@@ -43,9 +43,15 @@ export EXACTCUT_ALLOW_MATERIAL_FETCH=0
 export EXACTCUT_ALLOW_PUBLISH=0
 export EXACTCUT_ALLOW_AI=0
 export EXACTCUT_MATERIAL_FETCH_CMD=''
+export EXACTCUT_CLEAN_FETCH_CMD=''
+export EXACTCUT_SUBTITLE_FETCH_CMD=''
+export EXACTCUT_SUBTITLE_HEAD_CMD=''
 if [[ -n "${EXACTCUT_DEV_FETCH_ENV:-}" ]]; then
   export EXACTCUT_ALLOW_MATERIAL_FETCH=1
   export EXACTCUT_MATERIAL_FETCH_CMD="${EXACTCUT_PYTHON:-$DEVELOPMENT_ROOT/.venv/bin/python} -m exactcut.dev_fetch"
+  export EXACTCUT_CLEAN_FETCH_CMD="${EXACTCUT_PYTHON:-$DEVELOPMENT_ROOT/.venv/bin/python} -m exactcut.dev_fetch clean"
+  export EXACTCUT_SUBTITLE_FETCH_CMD="${EXACTCUT_PYTHON:-$DEVELOPMENT_ROOT/.venv/bin/python} -m exactcut.dev_fetch subtitle"
+  export EXACTCUT_SUBTITLE_HEAD_CMD="${EXACTCUT_PYTHON:-$DEVELOPMENT_ROOT/.venv/bin/python} -m exactcut.dev_fetch head-subtitle"
 fi
 export EXACTCUT_WORKER_ENABLED=1
 export EXACTCUT_PORT=8793

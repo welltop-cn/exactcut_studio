@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import fcntl
 import os
@@ -13,13 +14,22 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .dialogue_subtitles import (
+    build_unit_dialogue_concat,
+    clip_cues,
+    dialogue_style_identity,
+    normalize_language,
+    parse_srt_bytes,
+    subtitle_locale,
+    uses_clean_source,
+)
 from .errors import ValidationError
-from .fonts import font_path, load_font
-from .media import resolve_episode_video, run_checked, duration_ms, ffprobe
+from .fonts import font_for_text, font_path, font_sha256, has_cjk_or_kana, has_hangul, load_font
+from .media import resolve_episode_subtitle, resolve_source_video, run_checked, duration_ms, ffprobe
 from .source_cache import hold_shared_for, shared_for
 from .hook_visual import resolve_hook_visual, render_personalized_hook_png
 from .hook_emphasis import resolve_emphasis, manual_emphasis, plain_hook
-from .runtime import environment, protect_path
+from .runtime import environment, protect_path, source_root
 from .hook_options import HookOptions, approved_emphasis, hook_duration
 from .hook_presentation import presentation, sample_timeline_frames, approved_preview
 from .util import file_sha256, json_sha256, read_json, write_json_atomic
@@ -27,14 +37,60 @@ from . import diagnostics as diag
 from .segment_effects import cut_timeline, has_effects, effect_plan, video_frames, apply_effects
 
 
-def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def _font(size: int, *, text: str = '', language: str = 'en') -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    lang = normalize_language(language)
+    if lang != 'en' and text:
+        return load_font(font_for_text(text, language=lang, default_profile='title_card', strict=True), size)
     return load_font(font_path('title_card'), size)
 
 
-def _draw_centered_text(image: Image.Image, text: str, *, y: int, font_size: int, max_chars: int = 28) -> None:
+def _wrap_card_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_width: int) -> list[str]:
+    lines: list[str] = []
+    for paragraph in text.splitlines() or ['']:
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if ' ' in paragraph:
+            current = ''
+            for word in paragraph.split():
+                trial = f'{current} {word}'.strip()
+                if current and draw.textlength(trial, font=font) > max_width:
+                    lines.append(current)
+                    current = ''
+                if draw.textlength(word, font=font) > max_width and (has_cjk_or_kana(word) or has_hangul(word)):
+                    for ch in word:
+                        if current and draw.textlength(current + ch, font=font) > max_width:
+                            lines.append(current)
+                            current = ch
+                        else:
+                            current += ch
+                else:
+                    current = f'{current} {word}'.strip() if current else word
+            if current:
+                lines.append(current)
+        else:
+            current = ''
+            for ch in paragraph:
+                if current and draw.textlength(current + ch, font=font) > max_width:
+                    lines.append(current)
+                    current = ch
+                else:
+                    current += ch
+            if current:
+                lines.append(current)
+    return lines or [text]
+
+
+def _draw_centered_text(image: Image.Image, text: str, *, y: int, font_size: int, max_chars: int = 28,
+                        language: str = 'en') -> None:
     draw = ImageDraw.Draw(image)
-    font = _font(font_size)
-    lines = textwrap.wrap(text.strip(), width=max_chars) or [text]
+    lang = normalize_language(language)
+    font = _font(font_size, text=text, language=lang)
+    stripped = text.strip()
+    if lang == 'en':
+        lines = textwrap.wrap(stripped, width=max_chars) or [text]
+    else:
+        lines = _wrap_card_text(draw, stripped, font, int(image.width * 0.84))
     boxes = [draw.textbbox((0, 0), line, font=font, stroke_width=2) for line in lines]
     heights = [box[3] - box[1] for box in boxes]
     total_height = sum(heights) + max(0, len(lines) - 1) * 18
@@ -45,20 +101,47 @@ def _draw_centered_text(image: Image.Image, text: str, *, y: int, font_size: int
         cursor += height + 18
 
 
-def title_card_image(text: str, width: int, height: int) -> Image.Image:
+def title_card_image(text: str, width: int, height: int, *, language: str = 'en') -> Image.Image:
     image = Image.new("RGB", (width, height), "black")
-    _draw_centered_text(image, text, y=height // 2, font_size=64, max_chars=26)
+    _draw_centered_text(image, text, y=height // 2, font_size=64, max_chars=26, language=language)
     return image
 
 
-def _make_card_png(path: Path, text: str, width: int, height: int) -> None:
-    title_card_image(text, width, height).save(path)
+def _make_card_png(path: Path, text: str, width: int, height: int, *, language: str = 'en') -> None:
+    title_card_image(text, width, height, language=language).save(path)
 
 
-def _render_episode_unit(source: Path, start_ms: int, end_ms: int, output: Path, render: dict[str, Any]) -> None:
+def _render_episode_unit(source: Path, start_ms: int, end_ms: int, output: Path, render: dict[str, Any],
+                         *, dialogue_concat: Path | None = None) -> None:
     duration = (end_ms - start_ms) / 1000
     if duration <= 0:
         raise ValidationError("渲染片段时长必须大于0")
+    if dialogue_concat is not None:
+        fps = render['fps']
+        # Rescale both video and png_pipe (1/25s) concat overlay onto a common 1/90000 timebase
+        # so every frame-quantized dialogue boundary aligns bit-exact at any fps (24/25/30/60/NTSC).
+        graph = (
+            f"[0:v]scale={render['width']}:{render['height']}:force_original_aspect_ratio=increase,"
+            f"crop={render['width']}:{render['height']},setsar=1,fps={fps},"
+            f"settb=1/90000,setpts=N*90000/({fps})[v0];"
+            f"[1:v]settb=1/90000,setpts=PTS*25/({fps}),format=rgba[sub];"
+            f"[v0][sub]overlay=0:0:format=auto:eof_action=pass:shortest=0,format=yuv420p[v]"
+        )
+        run_checked([
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{start_ms / 1000:.3f}", "-accurate_seek", "-i", str(source),
+            "-f", "concat", "-safe", "0", "-i", str(dialogue_concat),
+            "-t", f"{duration:.3f}",
+            "-filter_complex", graph,
+            "-map", "[v]", "-map", "0:a:0?",
+            "-r", str(fps),
+            "-af", "aresample=async=1:first_pts=0",
+            "-c:v", render["video_codec"], "-preset", render["preset"], "-crf", str(render["crf"]),
+            "-pix_fmt", "yuv420p",
+            "-c:a", render["audio_codec"], "-ar", str(render["audio_rate"]), "-ac", str(render["audio_channels"]),
+            "-movflags", "+faststart", str(output),
+        ])
+        return
     vf = (
         f"scale={render['width']}:{render['height']}:force_original_aspect_ratio=increase,"
         f"crop={render['width']}:{render['height']},setsar=1,fps={render['fps']},format=yuv420p"
@@ -73,9 +156,10 @@ def _render_episode_unit(source: Path, start_ms: int, end_ms: int, output: Path,
     ])
 
 
-def _render_card_unit(text: str, duration_ms: int, output: Path, render: dict[str, Any], work: Path) -> None:
+def _render_card_unit(text: str, duration_ms: int, output: Path, render: dict[str, Any], work: Path,
+                      *, language: str = 'en') -> None:
     png = work / f"{output.stem}.png"
-    _make_card_png(png, text, int(render["width"]), int(render["height"]))
+    _make_card_png(png, text, int(render["width"]), int(render["height"]), language=language)
     _render_still_unit(png, duration_ms, output, render)
 
 
@@ -201,10 +285,10 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
                 frames: list[bytes] | None = None, cache_dir: Path | None = None,
                 preview_decision: dict | None = None, normalized_input: bool = False,
                 segment_plan: dict | None = None, brand_png: Path | None = None,
-                hook_floor: float = 0) -> dict[str, Any] | None:
+                hook_floor: float = 0, language: str = 'en') -> dict[str, Any] | None:
     if not hook_text.strip():
         if segment_plan is not None:
-            apply_effects(input_video, output, render, work, segment_plan, brand=brand_png)
+            apply_effects(input_video, output, render, work, segment_plan, brand=brand_png, language=language)
         elif brand_png is not None:
             _burn_brand(input_video, brand_png, output, render, normalized_input)
         else:
@@ -217,11 +301,12 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
         decision['preview_approved'] = True
     elif options is not None:
         overlay, decision = presentation(hook_text, emphasis, options, frames or [], work,
-                                         cache_dir or work/'placement', int(render['width']), int(render['height']))
+                                         cache_dir or work/'placement', int(render['width']), int(render['height']),
+                                         language=language)
     else:
         style = str(render.get("hook_style", "auto"))
         decision = resolve_hook_visual({"hook_text": hook_text}, input_video, work,
-            forced_style=None if style == "auto" else style, emphasis=emphasis)
+            forced_style=None if style == "auto" else style, emphasis=emphasis, language=language)
         overlay = render_personalized_hook_png(hook_text, work, decision,
             video_w=int(render["width"]), video_h=int(render["height"]))
     total_ms = duration_ms(input_video)
@@ -233,7 +318,7 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
         raise ValidationError("Hook 时长必须大于零，淡出时长不能为负")
     if segment_plan is not None:
         apply_effects(input_video, output, render, work, segment_plan,
-                      hook=overlay, hook_end=end_s, hook_fade=fade_s, brand=brand_png)
+                      hook=overlay, hook_end=end_s, hook_fade=fade_s, brand=brand_png, language=language)
         return {**decision, 'duration_ms': round(end_s * 1000), 'fade_out_ms': round(fade_s * 1000)}
     overlay_filter = "[1:v]format=rgba"
     if fade_s:
@@ -268,12 +353,53 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
     return {**decision, "duration_ms": round(end_s * 1000), "fade_out_ms": round(fade_s * 1000)}
 
 
-def source_fingerprints(project_dir: Path, timeline: list[dict], source_cache=None) -> list[dict]:
+def _assert_clean_source_path(source: Path, episode: str, language: str, *, drama_id: str | None = None) -> None:
+    resolved = source.resolve()
+    root_resolved = source_root().resolve()
+    if source.is_symlink():
+        raise ValidationError(f'{episode} 在 {language} 模式下禁止使用符号链接作为无字幕纯净原片：{source.name}')
+    if drama_id:
+        expected_dir = root_resolved / drama_id / 'clean'
+        if resolved.parent != expected_dir:
+            raise ValidationError(f'{episode} 在 {language} 模式下必须使用共享无字幕纯净原片（当前路径异常：{source}）')
+    else:
+        if resolved.parent.name != 'clean' or not resolved.is_relative_to(root_resolved):
+            raise ValidationError(f'{episode} 在 {language} 模式下必须使用共享无字幕纯净原片（当前路径异常：{source}）')
+
+
+def _assert_subtitle_source_path(subtitle: Path, episode: str, language: str, *, drama_id: str | None = None) -> None:
+    resolved = subtitle.resolve()
+    root_resolved = source_root().resolve()
+    locale = subtitle_locale(language)
+    if subtitle.is_symlink() or not locale:
+        raise ValidationError(f'{episode} 在 {language} 模式下字幕路径无效：{subtitle.name}')
+    if drama_id:
+        expected_dir = root_resolved / drama_id / 'subtitles' / locale
+        if resolved.parent != expected_dir:
+            raise ValidationError(f'{episode} 在 {language} 模式下必须使用共享字幕缓存（当前路径异常：{subtitle}）')
+    else:
+        if resolved.parent.name != locale or not resolved.is_relative_to(root_resolved):
+            raise ValidationError(f'{episode} 在 {language} 模式下必须使用共享字幕缓存（当前路径异常：{subtitle}）')
+
+
+def source_fingerprints(
+    project_dir: Path,
+    timeline: list[dict],
+    source_cache=None,
+    *,
+    language: str = 'en',
+    subtitle_snapshots: dict[str, bytes] | None = None,
+) -> list[dict]:
+    lang = normalize_language(language)
+    clean = uses_clean_source(lang)
+    drama_id = project_dir.name if project_dir.name.isdigit() else None
     sources = {}
     for item in timeline:
         if item['type'] != 'episode' or item['episode'] in sources:
             continue
-        source = resolve_episode_video(project_dir, item['episode'])
+        source = resolve_source_video(project_dir, item['episode'], language=lang)
+        if clean:
+            _assert_clean_source_path(source, item['episode'], lang, drama_id=drama_id)
         with shared_for(source):
             protect_path(source)
             stat = source.stat()
@@ -282,7 +408,27 @@ def source_fingerprints(project_dir: Path, timeline: list[dict], source_cache=No
             digest = cached['sha256'] if cached and cached['identity'] == identity else file_sha256(source)
         if source_cache is not None:
             source_cache[str(source)] = {'identity':identity,'sha256':digest}
-        sources[item['episode']] = {'episode':item['episode'], 'sha256':digest}
+        entry: dict[str, Any] = {'episode':item['episode'], 'sha256':digest}
+        if clean:
+            subtitle = resolve_episode_subtitle(project_dir, item['episode'], language=lang)
+            _assert_subtitle_source_path(subtitle, item['episode'], lang, drama_id=drama_id)
+            with shared_for(subtitle):
+                protect_path(subtitle)
+                sub_stat = subtitle.stat()
+                sub_identity = (sub_stat.st_ino, sub_stat.st_size, sub_stat.st_mtime_ns)
+                if subtitle_snapshots is not None:
+                    # Read once under shared lock so hash and rendered dialogue bytes are mathematically identical.
+                    raw_srt = subtitle.read_bytes()
+                    sub_digest = hashlib.sha256(raw_srt).hexdigest()
+                    subtitle_snapshots[item['episode']] = raw_srt
+                else:
+                    sub_cached = (source_cache or {}).get(str(subtitle))
+                    sub_digest = (sub_cached['sha256'] if sub_cached and sub_cached['identity'] == sub_identity
+                                  else file_sha256(subtitle))
+            if source_cache is not None:
+                source_cache[str(subtitle)] = {'identity': sub_identity, 'sha256': sub_digest}
+            entry['subtitle_sha256'] = sub_digest
+        sources[item['episode']] = entry
     return list(sources.values())
 
 
@@ -295,9 +441,13 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
             progress(name, **details)
     step('storage_check')
     render = config["render"]
+    language = normalize_language(getattr(request, 'subtitle_language', 'en'))
+    clean = uses_clean_source(language)
+    drama_id = project_dir.name if project_dir.name.isdigit() else None
     diag.event('render.plan', request_id=getattr(request, 'request_id', None), drama_id=project_dir.name,
                hook_characters=len(request.hook_text), config_sha256=json_sha256(config),
-               segments=len(safe_timeline), fps=render['fps'], width=render['width'], height=render['height'])
+               segments=len(safe_timeline), fps=render['fps'], width=render['width'], height=render['height'],
+               subtitle_language=language)
     for index, item in enumerate(safe_timeline):
         diag.event('render.segment_plan', request_id=getattr(request, 'request_id', None), segment=index+1,
                    **{k: item.get(k) for k in ('type', 'episode', 'start_ms', 'end_ms', 'duration_ms')})
@@ -311,7 +461,11 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     emphasis = None
     options = getattr(request, 'hook_options', None)
     step('source_check')
-    sources = source_fingerprints(project_dir,safe_timeline,source_cache)
+    subtitle_snapshots: dict[str, bytes] = {}
+    sources = source_fingerprints(
+        project_dir, safe_timeline, source_cache, language=language,
+        subtitle_snapshots=subtitle_snapshots if clean else None,
+    )
     preview_decision = approved_preview(project_dir,request,safe_timeline,sources) if options is not None else None
     if request.hook_text.strip() and render.get('hook_emphasis') == 'ai_semantic_v1':
         step('ai_emphasis')
@@ -329,8 +483,17 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     # Hook-only edits and renaming reuse the checked cut; source bytes and encoder settings are part of the key.
     base_render = {k:v for k,v in render.items() if not k.startswith('hook_')}
     decorated = has_effects(safe_timeline)
-    identity = {'version':3,'timeline':cut_timeline(safe_timeline),'sources':sources,
-                'render':base_render}
+    identity: dict[str, Any] = {'version':3,'timeline':cut_timeline(safe_timeline),'sources':sources,
+                                'render':base_render}
+    if language != 'en':
+        identity['subtitle_language'] = language
+        identity['dialogue_layer'] = dialogue_style_identity(language)
+        card_fonts = sorted({
+            font_sha256(font_for_text(str(item['text']), language=language, default_profile='title_card', strict=True))
+            for item in safe_timeline if item['type'] == 'title_card'
+        })
+        if card_fonts:
+            identity['title_card_fonts'] = card_fonts
     key = json_sha256(identity)
     cache = project_dir/'cache/render-base'
     cache.mkdir(parents=True, exist_ok=True)
@@ -359,18 +522,42 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
                     reused = False
             if not reused:
                 units, boundaries_ms, unit_checks, segment_frames = [], [], [], []
+                parsed_srts: dict[str, list] = {}
                 expected_ms = 0
                 for index, item in enumerate(safe_timeline):
                     step('base_cut', segment=index+1, total=len(safe_timeline), completed=index)
                     unit = work/f'unit-{index:04d}.mp4'
                     if item['type'] == 'episode':
-                        source = resolve_episode_video(project_dir,item['episode'])
+                        source = resolve_source_video(project_dir,item['episode'],language=language)
+                        if clean:
+                            _assert_clean_source_path(source, item['episode'], language, drama_id=drama_id)
                         hold_shared_for(source)
-                        duration = int(item['end_ms'])-int(item['start_ms'])
-                        _render_episode_unit(source,int(item['start_ms']),int(item['end_ms']),unit,render)
+                        start_ms, end_ms = int(item['start_ms']), int(item['end_ms'])
+                        duration = end_ms - start_ms
+                        dialogue_concat = None
+                        if clean:
+                            episode = item['episode']
+                            if episode not in parsed_srts:
+                                raw_srt = subtitle_snapshots[episode]
+                                try:
+                                    parsed_srts[episode] = parse_srt_bytes(raw_srt, episode=episode)
+                                except ValueError as exc:
+                                    raise ValidationError(str(exc)) from exc
+                            cues = clip_cues(parsed_srts[episode], start_ms, end_ms)
+                            if cues:
+                                dialogue_concat = build_unit_dialogue_concat(
+                                    cues, duration, language, int(render['width']), int(render['height']),
+                                    work / f'unit-{index:04d}-dialogue',
+                                    fps=render['fps'],
+                                    episode=episode,
+                                )
+                        _render_episode_unit(source, start_ms, end_ms, unit, render, dialogue_concat=dialogue_concat)
                     else:
                         duration = int(item['duration_ms'])
-                        _render_card_unit(str(item['text']),duration,unit,render,work)
+                        if language == 'en':
+                            _render_card_unit(str(item['text']),duration,unit,render,work)
+                        else:
+                            _render_card_unit(str(item['text']),duration,unit,render,work,language=language)
                     actual = duration_ms(unit)
                     tolerance = max(50,round(2000/float(render['fps'])))
                     diag.event('render.segment_qc', request_id=getattr(request, 'request_id', None), segment=index+1,
@@ -421,7 +608,7 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
             started = time.monotonic()
             visible=hook_duration(request.hook_text,options,meta['expected_duration_ms'])
             frames,coverage=sample_timeline_frames(project_dir,safe_timeline,work,visible,
-                                                   width=render['width'],height=render['height'])
+                                                   width=render['width'],height=render['height'],language=language)
             timings['frame_sampling'] = round(time.monotonic()-started,3)
         started = time.monotonic()
         step('hook_overlay', base_cache_reused=reused)
@@ -431,11 +618,12 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
         from .brand_overlay import render as render_brand, active as brand_active
         brand_png, hook_floor = (None, 0)
         if brand_active(getattr(request, 'brand_overlay', None)):
-            brand_png, hook_floor = render_brand(request.brand_overlay, int(render['width']), int(render['height']), work/'brand.png')
+            brand_png, hook_floor = render_brand(request.brand_overlay, int(render['width']), int(render['height']),
+                                                 work/'brand.png', language=language)
         hook_visual = _apply_hook(request_base,request.hook_text,hook_output,render,work,emphasis=emphasis,
                                  options=options,frames=frames,cache_dir=project_dir/'cache/hook-placement',
                                  preview_decision=preview_decision, normalized_input=True,
-                                 brand_png=brand_png, hook_floor=hook_floor,
+                                 brand_png=brand_png, hook_floor=hook_floor, language=language,
                                  **({'segment_plan': segment_plan} if segment_plan else {}))
         timings['hook_overlay'] = round(time.monotonic()-started,3)
         if hook_visual and coverage:hook_visual['sampling']=coverage
@@ -447,7 +635,7 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
             from .ending import still_image
             started = time.monotonic()
             step('ending_overlay')
-            png = still_image(project_dir, request_base, ending, render, work)
+            png = still_image(project_dir, request_base, ending, render, work, language=language)
             unit = work/'ending.mp4'
             from fractions import Fraction
             video = next(s for s in ffprobe(hook_output)['streams'] if s['codec_type'] == 'video')
@@ -472,4 +660,5 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     return {'expected_duration_ms':expected_ms,'edit_boundaries_ms':boundaries,
             'unit_checks':checks,'timeline':safe_timeline,'hook_visual':hook_visual,'ending_visual':ending_visual,
             'base_cache_reused':reused,'base_cache_key':key,'stage_seconds':timings,
-            **({'segment_effects': segment_plan} if segment_plan else {})}
+            **({'segment_effects': segment_plan} if segment_plan else {}),
+            **({'subtitle_language': language} if language != 'en' else {})}

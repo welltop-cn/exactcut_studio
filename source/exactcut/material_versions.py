@@ -324,17 +324,26 @@ def _semantic(draft, row):
         options = {k: v for k, v in content['hook_options'].items() if k != 'preview_key'}
         if options: content['hook_options'] = options
         else: content.pop('hook_options')
-    return json_sha256({'metadata': {k: v for k, v in draft.items() if k != 'rows'}, 'row': content})
+    metadata = {k: v for k, v in draft.items() if k != 'rows'}
+    if (metadata.get('subtitle_language') or 'en') == 'en':
+        metadata.pop('subtitle_language', None)
+    return json_sha256({'metadata': metadata, 'row': content})
 
 
 def save_draft(path, data):
     from . import workflow as w
+    from .dialogue_subtitles import normalize_language
     from .intake import compile_clips, compile_composition
     draft = copy.deepcopy(data.get('draft'))
     if not isinstance(draft, dict) or not isinstance(draft.get('rows'), list) or not all(isinstance(r, dict) for r in draft['rows']):
         raise ValueError('标准化内容格式错误')
     if len(str(draft)) > 1_000_000:
         raise ValueError('草稿内容过大')
+    lang = normalize_language(draft.get('subtitle_language'))
+    if lang == 'en':
+        draft.pop('subtitle_language', None)
+    else:
+        draft['subtitle_language'] = lang
     for row in draft['rows']:
         compile_composition(row); compile_clips(row)
     draft['creator2'] = 'agent'

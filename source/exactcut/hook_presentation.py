@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Literal
 from PIL import Image
 from pydantic import BaseModel, Field, ConfigDict
+from .dialogue_subtitles import dialogue_safe_zone_ratio, normalize_language, uses_clean_source
 from .hook_emphasis import responses_json, retry_ai, ai_model
 from .hook_options import HookOptions
 from .hook_visual import analyze_frame_image, choose_hook_visual, render_personalized_hook_png
-from .media import run_checked, duration_ms, resolve_episode_video, load_shots
+from .media import run_checked, duration_ms, resolve_source_video, load_shots
 from .runtime import environment, protect_path
 from .util import write_json_atomic, json_sha256, read_json, file_sha256
 from .hook_visual import HOOK_LAYOUT_VERSION, apply_hook_typography
@@ -85,22 +86,23 @@ def frame_schedule(project, timeline, visible_ms):
     return schedule,capped
 
 
-def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, height=1920):
+def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, height=1920, language='en'):
     protect_path(project)
+    lang = normalize_language(language)
     schedule,capped=frame_schedule(project,timeline,visible_ms)
     frames=[];checked=[];missing=False
     from .renderer import _make_card_png
     for index,(point,item,source_ms) in enumerate(schedule):
         output=work/f'placement-window-{index}.jpg'
         if item['type']=='episode':
-            try:video=resolve_episode_video(project,item['episode'])
+            try:video=resolve_source_video(project,item['episode'],language=lang)
             except (ValueError,RuntimeError):missing=True;continue
             protect_path(video)
             run_checked(['ffmpeg','-y','-v','error','-ss',f'{source_ms/1000:.3f}','-i',str(video),
                          '-frames:v','1','-vf',f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},scale=360:640',
                          '-q:v','3',str(output)],timeout=15,light=True)
         else:
-            _make_card_png(output,item['text'],width,height)
+            _make_card_png(output,item['text'],width,height,language=lang)
             with Image.open(output) as image:image.resize((360,640)).convert('RGB').save(output,format='JPEG')
         if not output.exists():raise ValueError('Hook 抽样未读到画面，请检查原片')
         frames.append(output.read_bytes());checked.append(point)
@@ -109,11 +111,12 @@ def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, h
                    'warning':'镜头较密，抽样已达上限，请人工检查整个 Hook 显示段' if capped else ''}
 
 
-def select_position(regions: list[dict]) -> dict:
+def select_position(regions: list[dict], *, extra_regions: list[dict] | None = None) -> dict:
+    effective = list(regions) + list(extra_regions or ())
     scores = {}
     for name, y in POSITIONS.items():
         score = 0.0
-        for r in regions:
+        for r in effective:
             overlap_w = max(0, min(.93, r['x']+r['width']) - max(.07, r['x']))
             overlap_h = max(0, min(y+.18, r['y']+r['height']) - max(y, r['y']))
             score += overlap_w * overlap_h / (r['width'] * r['height']) * (3 if r['kind']=='face' else 2)
@@ -129,9 +132,15 @@ def request_regions(frames, model):
     return responses_json(PLACEMENT_PROMPT, content, FrameRegions.model_json_schema(), 'hook_frame_regions', model)
 
 
-def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_dir: Path) -> dict:
+def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_dir: Path,
+              *, language: str = 'en', height: int = 1920) -> dict:
+    lang = normalize_language(language)
+    dialogue_zones = [dialogue_safe_zone_ratio(height)] if uses_clean_source(lang) else []
     if options.position != 'auto':
-        return {'position':options.position, 'y_ratio':POSITIONS[options.position], 'source':'manual', 'warning':''}
+        warning = ''
+        if dialogue_zones and options.position == 'bottom':
+            warning = '底部 Hook 可能与日/韩对白字幕重叠，建议改用顶部或中部位置'
+        return {'position':options.position, 'y_ratio':POSITIONS[options.position], 'source':'manual', 'warning':warning}
     default = {'position':'top','y_ratio':POSITIONS['top'],'source':'safe_default','warning':''}
     if not frames:
         return {**default,'warning':'尚无正片画面，仅展示排版；制作时再核查画面位置'}
@@ -158,7 +167,7 @@ def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_d
                 if any(r.x+r.width>1.001 or r.y+r.height>1.001 for r in checked.regions):
                     raise ValueError('invalid frame regions')
                 write_json_atomic(path,checked.model_dump())
-        decision=select_position([r.model_dump() for r in checked.regions])
+        decision=select_position([r.model_dump() for r in checked.regions], extra_regions=dialogue_zones)
         return {**decision,'source':'ai_sampled_frames','reason':checked.reason[:300],'cache_key':key,
                 'frames_checked':len(frames)}
     except (ValueError, RuntimeError, OSError) as exc:
@@ -168,12 +177,13 @@ def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_d
 
 
 def presentation(text: str, emphasis: dict, options: HookOptions, frames: list[bytes], work: Path, cache_dir: Path,
-                 width=1080, height=1920):
+                 width=1080, height=1920, *, language='en'):
+    lang = normalize_language(language)
     profile=analyze_frame_image(Image.open(io.BytesIO(frames[0]))) if frames else {}
     decision=choose_hook_visual({'hook_text':text},profile,
-        forced_style=None if options.style=='auto' else options.style,emphasis=emphasis)
-    apply_hook_typography(decision, options)
-    decision['placement']=placement(frames,options,emphasis,cache_dir)
+        forced_style=None if options.style=='auto' else options.style,emphasis=emphasis,language=lang)
+    apply_hook_typography(decision, options, language=lang, hook_text=text)
+    decision['placement']=placement(frames,options,emphasis,cache_dir,language=lang,height=height)
     output=render_personalized_hook_png(text,work,decision,video_w=width,video_h=height)
     small_font = decision['layout']['font_size'] / width * 360 < 16
     decision['readability_warning'] = (
@@ -191,6 +201,9 @@ def preview_identity(request, timeline, sources):
     if brand is not None and (brand.title_enabled or brand.logo_enabled):
         identity['brand_overlay'] = brand.model_dump(mode='json')
         identity['brand_layer_version'] = 2
+    lang = normalize_language(getattr(request, 'subtitle_language', 'en'))
+    if lang != 'en':
+        identity['subtitle_language'] = lang
     return identity
 
 

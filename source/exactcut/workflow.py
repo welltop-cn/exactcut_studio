@@ -291,9 +291,12 @@ def naming_scope(draft):
     from .compiler import production_date
     from .naming import build_material_filename, validate_material_filename
     date = production_date() if draft.get('standard_template_version') == 2 else str(draft.get('business_date', '')).replace('-', '').replace('/', '')
-    name = build_material_filename(date, draft.get('material_type') or 'typezxraw', draft.get('author', ''), 'agent', 1, draft.get('drama_id', ''))
+    name = build_material_filename(
+        date, draft.get('material_type') or 'typezxraw', draft.get('author', ''), 'agent', 1, draft.get('drama_id', ''),
+        subtitle_language=draft.get('subtitle_language') or 'en',
+    )
     parsed = validate_material_filename(name)
-    return tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id'))
+    return tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id', 'lang'))
 
 
 def allocate_sequences(draft, batch_id, *, all_new=False):
@@ -315,7 +318,7 @@ def allocate_sequences(draft, batch_id, *, all_new=False):
                 for version in state['versions'].values():
                     for request in version['manifest']['requests']:
                         parsed = validate_material_filename(request['output_filename'])
-                        if tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id')) == scope:
+                        if tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id', 'lang')) == scope:
                             owned.setdefault(int(parsed['seq']), set()).add(version['asset_id'])
             continue
         if (path / 'draft.json').exists():
@@ -328,7 +331,7 @@ def allocate_sequences(draft, batch_id, *, all_new=False):
         # Managed parents do not necessarily have a legacy confirmed.json.
         for name in material_versions.reserved_names(path):
             parsed = validate_material_filename(name)
-            if tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id')) == scope:
+            if tuple(parsed[key] for key in ('date', 'type', 'creator1', 'creator2', 'novel_id', 'lang')) == scope:
                 used.add(int(parsed['seq']))
     local = [int(row['seq']) for row in draft['rows'] if str(row.get('seq', '')).isdigit()]
     next_seq = max([0, *used, *owned, *local]) + 1
@@ -666,7 +669,13 @@ def _save_draft(batch_id, data):
     draft = data.get('draft')
     if not isinstance(draft, dict) or not isinstance(draft.get('rows'), list) or not all(isinstance(row, dict) for row in draft['rows']):
         raise ValueError('标准化内容格式错误')
+    from .dialogue_subtitles import normalize_language
     from .intake import compile_clips, compile_composition
+    lang = normalize_language(draft.get('subtitle_language'))
+    if lang == 'en':
+        draft.pop('subtitle_language', None)
+    else:
+        draft['subtitle_language'] = lang
     for row in draft['rows']:
         compile_composition(row)
         compile_clips(row)
@@ -1056,20 +1065,23 @@ def feedback_summary(can_access=None):
 def download(path, manifest, project):
     initialize_project(project, manifest)
     plan = download_plan(manifest)
+    from .dialogue_subtitles import normalize_language, read_srt_file, uses_clean_source
+    language = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
+    clean = uses_clean_source(language)
     update(path, 'downloading', f"准备正片：本批需要 {'、'.join(plan['required'])}", plan=plan,
            download_current_episode=None, download_current_received=0,
            download_current_total=0, download_speed_bps=None)
     checkpoint(path, 'download')
     from .errors import ValidationError
     from .material_download import validate_downloaded_video as check_video
-    from .media import resolve_episode_video, validate_manifest_sources
-    from .source_cache import ensure, reused_episodes
+    from .media import resolve_episode_subtitle, resolve_source_video, validate_manifest_sources
+    from .source_cache import ensure, ensure_clean, ensure_subtitles, reused_episodes
     found = {}
     skipped = []
     missing = []
     for episode in plan['required']:
         try:
-            video = resolve_episode_video(project, episode)
+            video = resolve_source_video(project, episode, language=language)
             check_video(video)
         except (ValidationError, RuntimeError, OSError):
             missing.append(episode)
@@ -1084,7 +1096,7 @@ def download(path, manifest, project):
             nonlocal last_sample
             total_files = 0
             total_bytes = received
-            directory = source_root() / manifest.drama_id
+            directory = (source_root() / manifest.drama_id / 'clean') if clean else (source_root() / manifest.drama_id)
             for required in plan['required']:
                 video = directory / f'{required}.mp4'
                 try:
@@ -1105,8 +1117,28 @@ def download(path, manifest, project):
                    download_current_total=expected, download_speed_bps=speed,
                    download_activity_at=now_iso(), last_progress_at=now_iso())
 
-        found.update(ensure(manifest.drama_id, missing, on_progress=report_download))
+        if clean:
+            found.update(ensure_clean(manifest.drama_id, missing, on_progress=report_download))
+        else:
+            found.update(ensure(manifest.drama_id, missing, on_progress=report_download))
         skipped.extend(reused_episodes())
+    if clean:
+        missing_srts = []
+        for episode in plan['required']:
+            try:
+                srt = resolve_episode_subtitle(project, episode, language=language)
+                read_srt_file(srt, episode=episode)
+            except (ValidationError, RuntimeError, OSError, ValueError):
+                missing_srts.append(episode)
+        from .runtime import environment, feature_flags
+        fetch_enabled = feature_flags()['material_fetch'] and environment() in {'production', 'development'}
+        if missing_srts:
+            ensure_subtitles(manifest.drama_id, language, missing_srts, refresh=True)
+        if fetch_enabled and plan['required']:
+            # Refresh already-cached SRTs when OSS ETag changed.
+            cached_srts = [ep for ep in plan['required'] if ep not in missing_srts]
+            if cached_srts:
+                ensure_subtitles(manifest.drama_id, language, cached_srts, refresh=True)
     validate_manifest_sources(manifest, project)
     fields = {'download_complete': True, 'downloaded_episodes': list(found),
               'download_current_episode': None, 'download_speed_bps': None}
@@ -1134,11 +1166,16 @@ def _produce(batch_id, *, render_only=False, request_id=None):
         preparation_started = time.monotonic()
         checkpoint(path, 'source_check', request_id=request_id)
         required = download_plan(manifest)['required']
-        from .media import resolve_episode_video
+        from .dialogue_subtitles import normalize_language, read_srt_file, uses_clean_source
+        from .media import resolve_episode_subtitle, resolve_source_video
+        language = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
+        clean = uses_clean_source(language)
         available = True
         try:
             for ep in required:
-                validate_downloaded_video(resolve_episode_video(project, ep))
+                validate_downloaded_video(resolve_source_video(project, ep, language=language))
+                if clean:
+                    read_srt_file(resolve_episode_subtitle(project, ep, language=language), episode=ep)
         except (RuntimeError, OSError, ValueError) as exc:
             available = False
             update(path, message=str(exc), source_repair_needed=True)

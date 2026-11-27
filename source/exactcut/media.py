@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError
+from .errors import MissingSourceError, ValidationError
 from .runtime import source_root
 from .util import load_config
 from . import diagnostics as diag
@@ -118,7 +118,67 @@ def resolve_episode_video(project_dir: Path, episode: str) -> Path:
     for candidate in candidates:
         if candidate.exists():
             return candidate.resolve()
-    raise ValidationError(f"缺少正片：{directory / f'{episode}.mp4'}")
+    raise MissingSourceError(f"缺少正片：{directory / f'{episode}.mp4'}")
+
+
+def _strict_shared_file(drama_id: str, rel_parts: tuple[str, ...], names: tuple[str, ...], suffix: str) -> Path | None:
+    """Resolve a file strictly inside source_root()/drama_id/<rel_parts> with no symlink escape below source_root."""
+    root = source_root()
+    root_resolved = root.resolve()
+    directory = root / drama_id
+    for part in rel_parts:
+        directory = directory / part
+    # Reject symlinks anywhere below source_root (while allowing macOS /var -> /private/var above source_root).
+    cursor = root
+    for seg in (drama_id, *rel_parts):
+        cursor = cursor / seg
+        if cursor.is_symlink():
+            return None
+    if not directory.is_dir():
+        return None
+    expected_dir = (root_resolved / drama_id).joinpath(*rel_parts)
+    if directory.resolve() != expected_dir:
+        return None
+    for name in names:
+        candidate = directory / f"{name}{suffix}"
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if resolved.parent == expected_dir:
+            return resolved
+    return None
+
+
+def resolve_source_video(project_dir: Path, episode: str, *, language: str) -> Path:
+    """Resolve episode video strictly according to subtitle_language policy.
+
+    For ja/ko, ONLY shared sources/<drama>/clean/EP*.mp4 is accepted — never falls back
+    to embedded-English originals or project-local directories.
+    """
+    from .dialogue_subtitles import uses_clean_source
+    if not uses_clean_source(language):
+        return resolve_episode_video(project_dir, episode)
+    drama_id = _project_drama_id(project_dir)
+    if drama_id:
+        found = _strict_shared_file(drama_id, ("clean",), (episode, episode.upper()), ".mp4")
+        if found is not None:
+            return found
+    raise MissingSourceError(f"缺少无字幕正片：{episode}")
+
+
+def resolve_episode_subtitle(project_dir: Path, episode: str, *, language: str) -> Path:
+    """Resolve the .srt subtitle file strictly from sources/<drama>/subtitles/<locale>/."""
+    from .dialogue_subtitles import SUBTITLE_LABELS, normalize_language, subtitle_locale
+    lang = normalize_language(language)
+    locale = subtitle_locale(lang)
+    if not locale:
+        raise ValidationError(f"语言 {lang} 不需要外挂字幕文件")
+    drama_id = _project_drama_id(project_dir)
+    if drama_id:
+        found = _strict_shared_file(drama_id, ("subtitles", locale), (episode, episode.upper()), ".srt")
+        if found is not None:
+            return found
+    raise MissingSourceError(f"缺少{SUBTITLE_LABELS[lang]}字幕：{episode}")
 
 
 def _shot_bounds(shot: dict[str, Any]) -> tuple[int, int]:
@@ -163,13 +223,15 @@ def resolve_full_episodes(manifest: Any, project_dir: Path):
     if not any(getattr(item, 'full_episode', False) or getattr(item, 'to_end', False) for request in manifest.requests for item in request.timeline):
         return manifest
     resolved = manifest.model_copy(deep=True)
+    language = getattr(resolved, 'subtitle_language', 'en')
     durations = {}
     for request in resolved.requests:
+        req_lang = getattr(request, 'subtitle_language', language)
         for index, item in enumerate(request.timeline):
             if not item.full_episode and not item.to_end:
                 continue
             if item.episode not in durations:
-                durations[item.episode] = duration_ms(resolve_episode_video(project_dir, item.episode))
+                durations[item.episode] = duration_ms(resolve_source_video(project_dir, item.episode, language=req_lang))
             start = 0 if item.full_episode else item.start_ms
             if durations[item.episode] <= start:
                 raise ValidationError(f'{item.episode} 实际时长未超过片段起点，不能剪到结尾')
@@ -178,7 +240,9 @@ def resolve_full_episodes(manifest: Any, project_dir: Path):
 
 
 def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any]:
+    from .dialogue_subtitles import clip_cues, read_srt_file, uses_clean_source, validate_cues_glyphs
     manifest = resolve_full_episodes(manifest, project_dir)
+    language = getattr(manifest, 'subtitle_language', 'en')
     project_cfg = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
     expected = str(project_cfg.get("project_id") or "").strip().strip("#")
     if expected != manifest.drama_id:
@@ -186,7 +250,9 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
     authorized = {str(item).upper() for item in project_cfg.get("authorized_episodes") or []}
     excluded = {str(item).upper() for item in project_cfg.get("excluded_episodes") or []}
     checked: dict[str, Any] = {}
+    cues_cache: dict[tuple[str, str], list[Any]] = {}
     for request in manifest.requests:
+        req_lang = getattr(request, 'subtitle_language', language)
         for item in request.timeline:
             if item.type != "episode":
                 continue
@@ -195,7 +261,7 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
                 raise ValidationError(f"{request.request_id} 使用了未授权剧集：{episode}")
             if episode in excluded and episode not in request.notes.upper():
                 raise ValidationError(f"{request.request_id} 使用排除剧集 {episode}，备注中没有明确授权")
-            source = resolve_episode_video(project_dir, episode)
+            source = resolve_source_video(project_dir, episode, language=req_lang)
             if episode in checked:
                 length = checked[episode]['duration_ms']
             else:
@@ -207,5 +273,18 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
                 raise ValidationError(f'{request.request_id} {episode} 片段起点超出实际素材时长')
             if int(item.end_ms or 0) > length + 50:
                 raise ValidationError(f"{request.request_id} {episode} 时间超过素材时长：{item.end_ms}>{length}")
+            if uses_clean_source(req_lang):
+                cue_key = (episode, req_lang)
+                if cue_key not in cues_cache:
+                    srt_path = resolve_episode_subtitle(project_dir, episode, language=req_lang)
+                    try:
+                        cues_cache[cue_key] = read_srt_file(srt_path, episode=episode)
+                    except ValueError as exc:
+                        raise ValidationError(str(exc)) from exc
+                clipped = clip_cues(cues_cache[cue_key], int(item.start_ms or 0), int(item.end_ms or length))
+                try:
+                    validate_cues_glyphs(clipped, req_lang, episode=episode)
+                except (ValueError, RuntimeError) as exc:
+                    raise ValidationError(str(exc)) from exc
             checked[episode] = {"source": str(source), "duration_ms": length}
     return checked

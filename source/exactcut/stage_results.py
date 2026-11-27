@@ -25,11 +25,16 @@ def result_path(job, jobs):
 
 
 def fingerprint(job, batches, root, *, source_digests=None, config=None, _retry_errors=False):
+    from .dialogue_subtitles import normalize_language, subtitle_locale, uses_clean_source
     if job.get('action') == 'prefetch':
         # The child checks the current desired plan before each episode. Editing
         # that plan must not invalidate resource-wait evidence for this job.
-        return json_sha256({'action': 'prefetch', 'project': job.get('project'),
-                            'episodes': job.get('episodes', [])})
+        lang = normalize_language(job.get('subtitle_language'))
+        payload = {'action': 'prefetch', 'project': job.get('project'),
+                   'episodes': job.get('episodes', [])}
+        if lang != 'en':
+            payload['subtitle_language'] = lang
+        return json_sha256(payload)
     path = batches / job.get('batch_id', '')
     values = {'phase': job.get('phase'), 'request_id': job.get('request_id'), 'config': {key: value for key, value in (load_config() if config is None else config).items() if job.get('phase') == 'render' and key in {'render', 'qc', 'safety'}}}
     for name in ('confirmed.json', 'source-prefetch.json'):
@@ -40,19 +45,33 @@ def fingerprint(job, batches, root, *, source_digests=None, config=None, _retry_
         values['approved_sha256'] = entry.get('approved_sha256')
         values['record_id'] = (entry.get('publication') or {}).get('feishu_record_id') if job.get('phase') == 'poll' else None
     if job.get('phase') == 'render' and 'confirmed.json' in values:
-        from .media import resolve_episode_video
+        from .media import resolve_episode_subtitle, resolve_source_video
         from .workflow import download_plan
         from .models import BatchManifest
         manifest = selected_manifest(BatchManifest.model_validate(values['confirmed.json']), job)
+        lang = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
+        clean = uses_clean_source(lang)
+        locale = subtitle_locale(lang)
+        project = root / 'projects' / manifest.drama_id
         sources = {}
         for episode in download_plan(manifest)['required']:
+            vid_key = f'clean:{episode}' if clean else episode
             try:
-                source = resolve_episode_video(root / 'projects' / manifest.drama_id, episode)
-                sources[episode] = source_digests[episode] if source_digests is not None else digest_evidence(source)['sha256']
-            except EvidenceMismatch: sources[episode] = None
+                source = resolve_source_video(project, episode, language=lang)
+                sources[vid_key] = source_digests[vid_key] if source_digests is not None else digest_evidence(source)['sha256']
+            except EvidenceMismatch: sources[vid_key] = None
             except (OSError, RuntimeError, ValueError):
                 if _retry_errors: raise
-                sources[episode] = None
+                sources[vid_key] = None
+            if clean:
+                srt_key = f'srt:{locale}:{episode}'
+                try:
+                    srt = resolve_episode_subtitle(project, episode, language=lang)
+                    sources[srt_key] = source_digests[srt_key] if source_digests is not None else digest_evidence(srt)['sha256']
+                except EvidenceMismatch: sources[srt_key] = None
+                except (OSError, RuntimeError, ValueError):
+                    if _retry_errors: raise
+                    sources[srt_key] = None
         values['sources'] = sources
     return json_sha256(values)
 
@@ -105,12 +124,18 @@ def artifacts(job, batches, root):
             files = [file for file in files if file not in originals]
             files.extend(media_path(path, request, record, preview=preview) for preview in (False, True))
     elif job.get('phase') == 'fetch' and (path / 'confirmed.json').exists():
-        from .media import resolve_episode_video
+        from .dialogue_subtitles import normalize_language, uses_clean_source
+        from .media import resolve_episode_subtitle, resolve_source_video
         from .workflow import download_plan
         from .models import BatchManifest
         manifest = BatchManifest.model_validate(read_json(path / 'confirmed.json'))
-        files = [resolve_episode_video(root / 'projects' / manifest.drama_id, episode)
-                 for episode in download_plan(manifest)['required']]
+        lang = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
+        clean = uses_clean_source(lang)
+        project = root / 'projects' / manifest.drama_id
+        for episode in download_plan(manifest)['required']:
+            files.append(resolve_source_video(project, episode, language=lang))
+            if clean:
+                files.append(resolve_episode_subtitle(project, episode, language=lang))
     return [digest_evidence(p) for p in files]
 
 
@@ -286,14 +311,24 @@ def selected_manifest(manifest, job):
 def source_paths(job, batches, root):
     path = batches / job.get('batch_id', '') / 'confirmed.json'
     if job.get('phase') != 'render' or not path.exists(): return {}
-    from .media import resolve_episode_video
+    from .dialogue_subtitles import normalize_language, subtitle_locale, uses_clean_source
+    from .media import resolve_episode_subtitle, resolve_source_video
     from .workflow import download_plan
     from .models import BatchManifest
     manifest = selected_manifest(BatchManifest.model_validate(read_json(path)), job)
+    lang = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
+    clean = uses_clean_source(lang)
+    locale = subtitle_locale(lang)
+    project = root / 'projects' / manifest.drama_id
     sources = {}
     for episode in download_plan(manifest)['required']:
-        try: sources[episode] = resolve_episode_video(root / 'projects' / manifest.drama_id, episode)
-        except (OSError, RuntimeError, ValueError): sources[episode] = None
+        vid_key = f'clean:{episode}' if clean else episode
+        try: sources[vid_key] = resolve_source_video(project, episode, language=lang)
+        except (OSError, RuntimeError, ValueError): sources[vid_key] = None
+        if clean:
+            srt_key = f'srt:{locale}:{episode}'
+            try: sources[srt_key] = resolve_episode_subtitle(project, episode, language=lang)
+            except (OSError, RuntimeError, ValueError): sources[srt_key] = None
     return sources
 
 

@@ -12,7 +12,7 @@ from typing import Literal
 from PIL import Image, ImageDraw, ImageOps
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .fonts import font_path, load_font
+from .fonts import font_for_text, font_path, load_font
 from .media import ffprobe, run_checked
 from .runtime import protect_path
 from .util import file_sha256
@@ -130,14 +130,18 @@ def snapshot_images(batch, project, manifest):
         image_file(project, options)
 
 
-def draw_guide(image, text):
+def draw_guide(image, text, *, language='en'):
     """Fit all text within the lower safe area, preserving user line breaks."""
     if not text:
         return image
     draw = ImageDraw.Draw(image)
+    if str(language or 'en').strip().lower() == 'en':
+        font_file = font_path('title_card')
+    else:
+        font_file = font_for_text(text, language=language, default_profile='title_card', strict=True)
     max_width, max_height = int(image.width * .86), int(image.height * .32)
     for size in range(max(10, round(image.width * 64 / 1080)), 5, -1):
-        font = load_font(font_path('title_card'), size)
+        font = load_font(font_file, size)
         stroke, spacing = max(1, round(size / 16)), max(2, round(size * .18))
         lines = []
         for paragraph in text.split('\n'):
@@ -162,7 +166,7 @@ def draw_guide(image, text):
     raise ValueError('结尾引导文案无法完整排版，请减少文字或换行')
 
 
-def still_image(project, base, options, render, work):
+def still_image(project, base, options, render, work, *, language='en'):
     width, height = int(render['width']), int(render['height'])
     if options.mode == 'image':
         source = decode_image(image_file(project, options).read_bytes())
@@ -181,7 +185,7 @@ def still_image(project, base, options, render, work):
             raise ValueError('无法提取素材最后一帧')
         with Image.open(png) as source:
             image = source.convert('RGB')
-    draw_guide(image, options.guide)
+    draw_guide(image, options.guide, language=language)
     png = work / 'ending.png'
     image.save(png)
     return png
