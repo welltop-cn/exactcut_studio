@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Incremental Git sync and Linux release helper for ExactCut.
+
+Uses a bare Git mirror at <deploy-root>/repo.git on the Linux host so each
+release pushes only incremental commit deltas instead of re-uploading full
+git bundles. No host addresses, keys, or secrets are stored in this script.
+"""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+def _repo_root():
+    return Path(__file__).resolve().parents[2]
+
+
+def _ssh_base(args):
+    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15']
+    if args.identity:
+        cmd.extend(['-i', str(Path(args.identity).expanduser())])
+    return cmd
+
+
+def _git_ssh_command(args):
+    parts = ['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15']
+    if args.identity:
+        parts.extend(['-i', str(Path(args.identity).expanduser())])
+    return ' '.join(shlex.quote(p) for p in parts)
+
+
+def _run(cmd, *, env=None, capture=False, input_bytes=None):
+    return subprocess.run(
+        cmd,
+        check=True,
+        env=env,
+        capture_output=capture,
+        input=input_bytes,
+    )
+
+
+def _remote(args, script, *, input_bytes=None, capture=False):
+    return _run(_ssh_base(args) + [args.host, script], input_bytes=input_bytes, capture=capture)
+
+
+def _resolve_commit(repo, ref):
+    if ref == 'HEAD':
+        dirty = subprocess.run(
+            ['git', '-C', str(repo), 'status', '--porcelain'],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if dirty:
+            raise RuntimeError('当前工作区存在未提交改动；请先提交或使用干净 worktree 再发布')
+    return subprocess.run(
+        ['git', '-C', str(repo), 'rev-parse', '--verify', f'{ref}^{{commit}}'],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _sync_commit(args, repo, commit, ref_name):
+    mirror = f'{args.root.rstrip("/")}/repo.git'
+    _remote(args, f'if [ ! -d {shlex.quote(mirror)} ]; then git init --bare -q {shlex.quote(mirror)}; fi')
+    remote_url = f'ssh://{args.host}{mirror}'
+    env = dict(os.environ, GIT_SSH_COMMAND=_git_ssh_command(args))
+    _run(['git', '-C', str(repo), 'push', '--no-tags', remote_url, f'{commit}:refs/releases/{ref_name}'], env=env)
+    return mirror
+
+
+def _install_ops(args, repo, commit):
+    ops_bytes = subprocess.run(
+        ['git', '-C', str(repo), 'show', f'{commit}:source/deploy/linux_ops.py'],
+        check=True, capture_output=True,
+    ).stdout
+    ops_path = f'{args.root.rstrip("/")}/bin/linux-ops'
+    tmp_path = f'{ops_path}.new'
+    backup_path = f'{ops_path}.bak-{commit[:7]}'
+    script = (
+        f'set -eu; '
+        f'mkdir -p {shlex.quote(os.path.dirname(ops_path))}; '
+        f'if [ -f {shlex.quote(ops_path)} ]; then cp -p {shlex.quote(ops_path)} {shlex.quote(backup_path)}; fi; '
+        f'cat > {shlex.quote(tmp_path)}; '
+        f'chmod 755 {shlex.quote(tmp_path)}; '
+        f'mv {shlex.quote(tmp_path)} {shlex.quote(ops_path)}'
+    )
+    _remote(args, script, input_bytes=ops_bytes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', default=os.environ.get('EXACTCUT_DEPLOY_HOST', ''),
+                        help='SSH target, e.g. root@<server> (or set EXACTCUT_DEPLOY_HOST)')
+    parser.add_argument('--root', default=os.environ.get('EXACTCUT_DEPLOY_ROOT', '/srv/exactcut'),
+                        help='Deployment root on Linux host (default: /srv/exactcut)')
+    parser.add_argument('--identity', default=os.environ.get('EXACTCUT_SSH_KEY', ''),
+                        help='Optional SSH private key path (or set EXACTCUT_SSH_KEY)')
+    parser.add_argument('--repo', type=Path, default=_repo_root(),
+                        help='Local clean Git repository path (default: current repo)')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    sync_cmd = sub.add_parser('sync', help='Incrementally push a committed ref to <root>/repo.git')
+    sync_cmd.add_argument('--ref', default='HEAD')
+    sync_cmd.add_argument('--tag-name', default='latest')
+
+    build_cmd = sub.add_parser('build', help='Sync commit and run linux-ops build on the Linux host')
+    build_cmd.add_argument('version')
+    build_cmd.add_argument('--ref', default='HEAD')
+    build_cmd.add_argument('--validation-workers', type=int, default=None)
+    build_cmd.add_argument('--update-ops', action='store_true',
+                           help='Update <root>/bin/linux-ops from <ref>:source/deploy/linux_ops.py before building')
+
+    pub_cmd = sub.add_parser('publish', help='Check switch compatibility and publish a sealed release')
+    pub_cmd.add_argument('version')
+    pub_cmd.add_argument('--drain-timeout', type=float, default=300)
+    pub_cmd.add_argument('--health-timeout', type=float, default=60)
+
+    sub.add_parser('status', help='Show remote linux-ops status')
+
+    args = parser.parse_args()
+    if not args.host:
+        raise RuntimeError('请通过 --host 或环境变量 EXACTCUT_DEPLOY_HOST 指定目标服务器')
+
+    ops_bin = f'{args.root.rstrip("/")}/bin/linux-ops'
+    if args.command == 'status':
+        _remote(args, f'{shlex.quote(ops_bin)} --root {shlex.quote(args.root)} status')
+        return
+
+    if args.command == 'sync':
+        commit = _resolve_commit(args.repo.resolve(), args.ref)
+        mirror = _sync_commit(args, args.repo.resolve(), commit, args.tag_name)
+        print(f'synced {commit} -> {args.host}:{mirror} (refs/releases/{args.tag_name})')
+        return
+
+    if args.command == 'build':
+        repo = args.repo.resolve()
+        commit = _resolve_commit(repo, args.ref)
+        mirror = _sync_commit(args, repo, commit, args.version)
+        if args.update_ops:
+            _install_ops(args, repo, commit)
+        parts = [ops_bin, '--root', args.root, 'build', args.version, '--repo', mirror, '--ref', commit]
+        if args.validation_workers is not None:
+            parts.extend(['--validation-workers', str(args.validation_workers)])
+        _remote(args, ' '.join(shlex.quote(p) for p in parts))
+        return
+
+    if args.command == 'publish':
+        check_cmd = ' '.join(shlex.quote(p) for p in [ops_bin, '--root', args.root, 'check-switch', args.version])
+        pub_cmd_str = ' '.join(shlex.quote(p) for p in [
+            ops_bin, '--root', args.root, 'publish', args.version,
+            '--drain-timeout', str(args.drain_timeout),
+            '--health-timeout', str(args.health_timeout),
+        ])
+        status_cmd = ' '.join(shlex.quote(p) for p in [ops_bin, '--root', args.root, 'status'])
+        _remote(args, f'set -eu; {check_cmd}; {pub_cmd_str}; {status_cmd}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1)

@@ -13,8 +13,12 @@ import tempfile
 # Each xdist worker (or a serial run) gets a private data root so execution
 # locks and queue files under .web-state are never shared between processes.
 _WORKER = os.environ.get('PYTEST_XDIST_WORKER', 'main')
-if 'EXACTCUT_DATA_ROOT' not in os.environ:
+if not os.environ.get('EXACTCUT_DATA_ROOT'):
     _DATA_ROOT = tempfile.mkdtemp(prefix=f'exactcut-test-{_WORKER}-')
+    os.environ['EXACTCUT_DATA_ROOT'] = _DATA_ROOT
+elif _WORKER != 'main':
+    _DATA_ROOT = os.path.join(os.environ['EXACTCUT_DATA_ROOT'], _WORKER)
+    os.makedirs(_DATA_ROOT, exist_ok=True)
     os.environ['EXACTCUT_DATA_ROOT'] = _DATA_ROOT
 else:
     _DATA_ROOT = None

@@ -128,6 +128,19 @@ class Docker:
         item = json.loads(output('docker', 'image', 'inspect', image))[0]
         return item['Id'], (item.get('Config', {}).get('Labels') or {}).get('org.opencontainers.image.revision')
 
+    def image_exists(self, image):
+        return subprocess.run(['docker', 'image', 'inspect', image],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    def image_id(self, image):
+        result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ''
+
+    def remove_image(self, image):
+        subprocess.run(['docker', 'image', 'rm', image],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def occupied(self, settings):
         return bool(output('docker', 'ps', '-a', '--filter',
                            'label=com.docker.compose.project=' + settings['instance'], '--format', '{{.ID}}'))
@@ -660,12 +673,65 @@ def recover(root, *, version=None, engine=None, health_timeout=60):
             return result
 
 
-def build(root, repo, version):
+RUNTIME_STAGE_MARKER = 'FROM runtime-base AS runtime'
+
+
+def _host_memory_gib():
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith('MemTotal:'):
+                return max(1, int(line.split()[1]) // (1024 * 1024))
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def validation_resources(workers=None):
+    host_cpus = os.cpu_count() or 1
+    mem_gib = _host_memory_gib()
+    if workers is None:
+        chosen = min(8, max(1, host_cpus // 2))
+        if mem_gib is not None:
+            chosen = max(1, min(chosen, max(1, mem_gib // 3)))
+    else:
+        if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= 16:
+            raise ValueError('validation workers 必须是 1–16 的整数')
+        chosen = workers
+    memory_gb = max(2, chosen)
+    if mem_gib is not None:
+        memory_gb = max(2, min(memory_gb, max(2, mem_gib // 2)))
+    return {
+        'workers': chosen,
+        'cpus': str(chosen),
+        'cpu_shares': '256',
+        'memory': f'{memory_gb}g',
+        'pids_limit': str(max(256, chosen * 256)),
+    }
+
+
+def validation_base_key(source, parent_image_id=''):
+    dockerfile = (source / 'source/Dockerfile').read_text()
+    base_stage = dockerfile.split(RUNTIME_STAGE_MARKER, 1)[0]
+    digest = hashlib.sha256()
+    digest.update(parent_image_id.encode())
+    digest.update(b'\0')
+    digest.update(base_stage.encode())
+    for relative in ('source/requirements.lock.txt', 'source/requirements-sam2.txt',
+                     'source/requirements-dev.lock.txt'):
+        path = source / relative
+        digest.update(b'\0' + relative.encode() + b'\0')
+        digest.update(path.read_bytes() if path.exists() else b'')
+    return digest.hexdigest()[:16]
+
+
+def build(root, repo, version, *, ref='HEAD', validation_workers=None):
     """Archive clean committed source, build once, run isolated Linux tests, seal metadata."""
+    resources = validation_resources(validation_workers)
     with operation_lock(root):
-        if output('git', '-C', repo, 'status', '--porcelain'):
+        is_bare = output('git', '-C', repo, 'rev-parse', '--is-bare-repository') == 'true'
+        if not is_bare and output('git', '-C', repo, 'status', '--porcelain'):
             raise RuntimeError('只允许从已提交且干净的仓库构建版本')
-        commit = output('git', '-C', repo, 'rev-parse', 'HEAD')
+        commit = output('git', '-C', repo, 'rev-parse', '--verify', f'{ref}^{{commit}}')
         folder = version_path(root, version)
         if folder.exists():
             raise RuntimeError('版本目录已存在，禁止覆盖')
@@ -673,7 +739,7 @@ def build(root, repo, version):
         source = folder / 'source'
         source.mkdir()
         with tempfile.TemporaryFile() as archive:
-            run('git', '-C', repo, 'archive', '--format=tar', 'HEAD', stdout=archive)
+            run('git', '-C', repo, 'archive', '--format=tar', commit, stdout=archive)
             archive.seek(0)
             with tarfile.open(fileobj=archive) as stream:
                 for member in stream:
@@ -701,48 +767,91 @@ def build(root, repo, version):
         policy = read(source / 'source/deploy/data-schema.json')
         if policy != {'version': 1, 'readable': [1]}:
             raise RuntimeError('此阶段只允许data schema 1')
+        docker = Docker()
         image = 'exactcut-web:' + version.lower()
         with (folder / 'build.log').open('w') as log:
             run('docker', 'build', '--build-arg', 'EXACTCUT_COMMIT=' + commit, '-t', image,
                 '-f', source / 'source/Dockerfile', source, stdout=log, stderr=subprocess.STDOUT)
-        image_id, revision = Docker().inspect_image(image)
+        image_id, revision = docker.inspect_image(image)
         if revision != commit:
             raise RuntimeError('镜像提交标签不匹配')
-        if not Docker().stage_protocol(image_id):
+        if not docker.stage_protocol(image_id):
             raise RuntimeError('镜像缺少阶段任务协议标签')
         test_image = 'exactcut-validation:' + version.lower()
         # BuildKit treats a bare sha256 ID in FROM as a Docker Hub repository.
         # Use the local tag only for the validation build, then recheck its ID.
         # The runtime image carries only requirements.lock.txt; test tools (pytest, xdist)
-        # are added to this throwaway validation image from requirements-dev.lock.txt.
-        dockerfile = (f'FROM {image}\nRUN apt-get update && apt-get install -y --no-install-recommends git nodejs '
-                      '&& rm -rf /var/lib/apt/lists/*\n'
-                      'COPY source/requirements.lock.txt source/requirements-dev.lock.txt /tmp/exactcut-deps/\n'
-                      'RUN pip install --no-cache-dir -r /tmp/exactcut-deps/requirements-dev.lock.txt\n')
+        # live in a cached validation-base layer built from runtime-base + requirements-dev.lock.txt.
+        dockerfile_path = source / 'source/Dockerfile'
+        dockerfile_text = dockerfile_path.read_text() if dockerfile_path.exists() else ''
         with (folder / 'test-image.log').open('w') as log:
-            run('docker', 'build', '-t', test_image, '-f', '-', source, input=dockerfile, text=True,
-                stdout=log, stderr=subprocess.STDOUT)
-        if Docker().inspect_image(image) != (image_id, commit):
+            if RUNTIME_STAGE_MARKER in dockerfile_text:
+                parent_match = re.search(r'^FROM\s+(\S+)\s+AS\s+runtime-base\b', dockerfile_text, re.M)
+                parent_id = docker.image_id(parent_match[1]) if parent_match and hasattr(docker, 'image_id') else ''
+                base_key = validation_base_key(source, parent_id)
+                validation_base = 'exactcut-validation-base:' + base_key
+                has_base = docker.image_exists(validation_base) if hasattr(docker, 'image_exists') else False
+                if not has_base:
+                    runtime_base = 'exactcut-runtime-base:' + base_key
+                    run('docker', 'build', '--target', 'runtime-base', '-t', runtime_base,
+                        '-f', dockerfile_path, source, stdout=log, stderr=subprocess.STDOUT)
+                    base_dockerfile = (
+                        f'FROM {runtime_base}\n'
+                        'RUN apt-get update && apt-get install -y --no-install-recommends git nodejs '
+                        '&& rm -rf /var/lib/apt/lists/*\n'
+                        'COPY source/requirements.lock.txt source/requirements-dev.lock.txt /tmp/exactcut-deps/\n'
+                        'RUN pip install --no-cache-dir -r /tmp/exactcut-deps/requirements-dev.lock.txt\n'
+                    )
+                    run('docker', 'build', '-t', validation_base, '-f', '-', source,
+                        input=base_dockerfile, text=True, stdout=log, stderr=subprocess.STDOUT)
+                overlay_dockerfile = (
+                    f'FROM {validation_base}\n'
+                    f'COPY --from={image} /app /app\n'
+                    f'COPY --from={image} /entrypoint.sh /entrypoint.sh\n'
+                )
+                with tempfile.TemporaryDirectory(prefix='exactcut-empty-ctx-') as empty_context:
+                    run('docker', 'build', '-t', test_image, '-f', '-', empty_context,
+                        input=overlay_dockerfile, text=True, stdout=log, stderr=subprocess.STDOUT)
+            else:
+                dockerfile = (f'FROM {image}\nRUN apt-get update && apt-get install -y --no-install-recommends git nodejs '
+                              '&& rm -rf /var/lib/apt/lists/*\n'
+                              'COPY source/requirements.lock.txt source/requirements-dev.lock.txt /tmp/exactcut-deps/\n'
+                              'RUN pip install --no-cache-dir -r /tmp/exactcut-deps/requirements-dev.lock.txt\n')
+                run('docker', 'build', '-t', test_image, '-f', '-', source, input=dockerfile, text=True,
+                    stdout=log, stderr=subprocess.STDOUT)
+        if docker.inspect_image(image) != (image_id, commit):
             raise RuntimeError('测试镜像构建期间运行镜像被替换')
-        command = ['docker', 'run', '--rm', '--cpus=1', '--memory=2g', '--pids-limit=256',
+        pytest_args = ['-m', 'pytest', '-o', 'addopts=', '-q', '--tb=short', '-p', 'no:cacheprovider']
+        if resources['workers'] > 1:
+            pytest_args.extend(['-n', str(resources['workers']), '--dist=worksteal'])
+        command = ['docker', 'run', '--rm',
+                   f'--cpus={resources["cpus"]}',
+                   f'--cpu-shares={resources["cpu_shares"]}',
+                   f'--memory={resources["memory"]}',
+                   f'--pids-limit={resources["pids_limit"]}',
                    '--entrypoint', 'python', '-v', str(source) + ':/acceptance:ro', '-w', '/acceptance/source',
                    '-e', 'PYTHONPATH=/acceptance/source', '-e', 'EXACTCUT_DATA_ROOT=/tmp/exactcut-tests',
                    '-e', 'EXACTCUT_ENVIRONMENT=development', '-e', 'EXACTCUT_WORKER_ENABLED=1',
                    '-e', 'EXACTCUT_ALLOW_AI=0', '-e', 'EXACTCUT_ALLOW_PUBLISH=0',
                    '-e', 'EXACTCUT_ALLOW_MATERIAL_FETCH=0', '-e', 'EXACTCUT_ALLOW_EXTERNAL_WRITES=0',
-                   test_image, '-m', 'pytest', '-o', 'addopts=', '-q', '--tb=short', '-p', 'no:cacheprovider']
+                   test_image, *pytest_args]
+        started = time.monotonic()
         with (folder / 'tests.log').open('w') as log:
             run(*command, stdout=log, stderr=subprocess.STDOUT)
+        duration_seconds = round(time.monotonic() - started, 2)
         summary = (folder / 'tests.log').read_text()
         passed = re.search(r'(\d+) passed', summary)
         if not passed:
             raise RuntimeError('缺少测试通过结果')
         shutil.copyfile(source / 'source/docker-compose.production.yml', folder / 'compose.yml')
         record = {'version': version, 'commit': commit, 'image': image_id, 'data_schema': policy,
-                  'tests': {'exit_code': 0, 'passed': int(passed[1])},
+                  'tests': {'exit_code': 0, 'passed': int(passed[1]),
+                            'workers': resources['workers'], 'duration_seconds': duration_seconds},
                   'compose_sha256': sha(folder / 'compose.yml'), 'tests_sha256': sha(folder / 'tests.log')}
         write(folder / 'release.json', record)
-        verify(root, version, Docker())
+        verify(root, version, docker)
+        if hasattr(docker, 'remove_image'):
+            docker.remove_image(test_image)
         return record
 
 
@@ -797,6 +906,8 @@ def main():
     build_command = sub.add_parser('build')
     build_command.add_argument('version')
     build_command.add_argument('--repo', type=Path, required=True)
+    build_command.add_argument('--ref', default='HEAD')
+    build_command.add_argument('--validation-workers', type=int, default=None)
     for command in ('publish', 'rollback'):
         item = sub.add_parser(command)
         item.add_argument('version', nargs='?' if command == 'rollback' else None)
@@ -818,7 +929,8 @@ def main():
         result = initialize(root, args.runtime_config, instance=args.instance, backend_port=args.backend_port,
                             public_port=args.public_port, cpus=args.cpus, memory=args.memory)
     elif args.command == 'build':
-        result = build(root, args.repo.resolve(), args.version)
+        result = build(root, args.repo.resolve(), args.version,
+                       ref=args.ref, validation_workers=args.validation_workers)
     elif args.command == 'check-switch':
         result = check_switch(root, args.version)
         print(json.dumps(result, ensure_ascii=False, indent=2))

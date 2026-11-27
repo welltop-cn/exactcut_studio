@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS runtime-base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg antiword procps libglib2.0-0 libgl1 \
@@ -19,20 +19,6 @@ RUN if [ "$EXACTCUT_WITH_SAM2" = "1" ]; then \
       && python -c "import torch, torchvision; from sam2.build_sam import build_sam2_video_predictor; assert torch.version.cuda is None"; \
     elif [ "$EXACTCUT_WITH_SAM2" != "0" ]; then exit 1; fi
 
-COPY source/exactcut ./exactcut
-COPY source/config ./config
-COPY source/templates ./templates
-COPY integrations/drama-material-hub/scripts /app/integrations/drama-material-hub/scripts
-COPY source/docker/entrypoint.sh /entrypoint.sh
-RUN chmod 755 /entrypoint.sh
-
-ARG EXACTCUT_COMMIT=unversioned
-LABEL org.opencontainers.image.revision=$EXACTCUT_COMMIT
-LABEL io.exactcut.stage-protocol="1"
-LABEL io.exactcut.media-protocol="1"
-LABEL io.exactcut.editor-protocol="1"
-LABEL io.exactcut.subtitle-protocol="1"
-
 ENV PYTHONPATH=/app/source \
     PYTHONUNBUFFERED=1 \
     EXACTCUT_DATA_ROOT=/data \
@@ -46,5 +32,22 @@ ENV PYTHONPATH=/app/source \
     EXACTCUT_BIND=0.0.0.0 \
     EXACTCUT_RELEASE_ID=development
 
+LABEL io.exactcut.stage-protocol="1"
+LABEL io.exactcut.media-protocol="1"
+LABEL io.exactcut.editor-protocol="1"
+LABEL io.exactcut.subtitle-protocol="1"
+
 EXPOSE 8792
 ENTRYPOINT ["/entrypoint.sh"]
+
+FROM runtime-base AS runtime
+
+COPY source/docker/entrypoint.sh /entrypoint.sh
+RUN chmod 755 /entrypoint.sh
+COPY source/config ./config
+COPY source/templates ./templates
+COPY integrations/drama-material-hub/scripts /app/integrations/drama-material-hub/scripts
+COPY source/exactcut ./exactcut
+
+ARG EXACTCUT_COMMIT=unversioned
+LABEL org.opencontainers.image.revision=$EXACTCUT_COMMIT

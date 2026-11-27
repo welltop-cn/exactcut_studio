@@ -205,3 +205,83 @@ def test_build_refuses_dirty_source_before_creating_release(ops, tmp_path):
     with pytest.raises(RuntimeError, match='干净'):
         ops.build(root, repo, 'fixture')
     assert not (root / 'releases/fixture').exists()
+
+
+def test_validation_resources_auto_scales_within_host_cpu_and_memory(ops, monkeypatch):
+    monkeypatch.setattr(ops.os, 'cpu_count', lambda: 16)
+    monkeypatch.setattr(ops, '_host_memory_gib', lambda: 30)
+    assert ops.validation_resources() == {
+        'workers': 8, 'cpus': '8', 'cpu_shares': '256', 'memory': '8g', 'pids_limit': '2048',
+    }
+    monkeypatch.setattr(ops.os, 'cpu_count', lambda: 4)
+    monkeypatch.setattr(ops, '_host_memory_gib', lambda: 8)
+    assert ops.validation_resources() == {
+        'workers': 2, 'cpus': '2', 'cpu_shares': '256', 'memory': '2g', 'pids_limit': '512',
+    }
+    monkeypatch.setattr(ops.os, 'cpu_count', lambda: 1)
+    monkeypatch.setattr(ops, '_host_memory_gib', lambda: 2)
+    assert ops.validation_resources() == {
+        'workers': 1, 'cpus': '1', 'cpu_shares': '256', 'memory': '2g', 'pids_limit': '256',
+    }
+    for bad in (0, 17, True, '4'):
+        with pytest.raises(ValueError, match='validation workers'):
+            ops.validation_resources(bad)
+
+
+def test_build_supports_bare_repo_ref_and_parallel_or_serial_workers(ops, tmp_path, monkeypatch):
+    work = tmp_path / 'work'
+    for relative, text in {
+        'source/deploy/data-schema.json': '{"version": 1, "readable": [1]}',
+        'source/docker-compose.production.yml': 'services: {}\n',
+        'source/requirements.lock.txt': 'runtime==1.0\n',
+        'source/requirements-dev.lock.txt': '-r requirements.lock.txt\npytest==9.1.1\n',
+    }.items():
+        (work / relative).parent.mkdir(parents=True, exist_ok=True)
+        (work / relative).write_text(text)
+    subprocess.run(['git', 'init', '-q', str(work)], check=True)
+    subprocess.run(['git', '-C', str(work), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(work), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                    'commit', '-qm', 'initial'], check=True)
+    commit = subprocess.run(['git', '-C', str(work), 'rev-parse', 'HEAD'], check=True,
+                            capture_output=True, text=True).stdout.strip()
+    bare = tmp_path / 'mirror.git'
+    subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True)
+    subprocess.run(['git', '-C', str(work), 'push', '-q', str(bare), f'{commit}:refs/releases/v1'], check=True)
+
+    run_commands = []
+    real_run = ops.run
+
+    def fake_run(*args, **kwargs):
+        if args[0] != 'docker':
+            return real_run(*args, **kwargs)
+        if args[1] == 'run':
+            run_commands.append(tuple(map(str, args)))
+            kwargs['stdout'].write('12 passed\n')
+
+    class FakeDocker:
+        def inspect_image(self, image):
+            return 'sha256:' + 'd' * 64, commit
+
+        def stage_protocol(self, image):
+            return True
+
+    monkeypatch.setattr(ops, 'run', fake_run)
+    monkeypatch.setattr(ops, 'Docker', FakeDocker)
+    monkeypatch.setattr(ops, 'verify', lambda *args: None)
+    monkeypatch.setattr(ops, '_host_memory_gib', lambda: 30)
+    root = tmp_path / 'deployment'
+    root.mkdir()
+
+    rec_parallel = ops.build(root, bare, 'v-parallel', ref=commit, validation_workers=4)
+    assert rec_parallel['commit'] == commit
+    assert rec_parallel['tests']['workers'] == 4
+    assert rec_parallel['tests']['duration_seconds'] >= 0
+    cmd_p = run_commands[-1]
+    assert '--cpus=4' in cmd_p and '--cpu-shares=256' in cmd_p and '--memory=4g' in cmd_p
+    assert '--pids-limit=1024' in cmd_p and '-n' in cmd_p and '--dist=worksteal' in cmd_p
+
+    rec_serial = ops.build(root, bare, 'v-serial', ref='refs/releases/v1', validation_workers=1)
+    assert rec_serial['tests']['workers'] == 1
+    cmd_s = run_commands[-1]
+    assert '--cpus=1' in cmd_s and '--memory=2g' in cmd_s and '--pids-limit=256' in cmd_s
+    assert '-n' not in cmd_s

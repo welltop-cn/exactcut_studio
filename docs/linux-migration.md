@@ -28,12 +28,19 @@
 
 ```sh
 python3 source/deploy/linux_ops.py --root <部署根> status
-python3 source/deploy/linux_ops.py --root <部署根> build <版本> --repo <干净工程仓库>
+python3 source/deploy/linux_ops.py --root <部署根> build <版本> --repo <干净工程仓库或裸仓库> [--ref <提交>] [--validation-workers <并发数>]
 python3 source/deploy/linux_ops.py --root <部署根> publish <版本>
 python3 source/deploy/linux_ops.py --root <部署根> status
 ```
 
-构建只接受已提交且干净的工程，固定镜像身份，并在独立验证镜像中执行完整测试。运行镜像只安装运行依赖，测试工具在验证镜像内。版本目录不可重复覆盖。
+日常增量同步与发布可使用便携脚本 `source/bin/linux-release`（通过 `--host` / `EXACTCUT_DEPLOY_HOST` 指定目标主机，向服务器 `<部署根>/repo.git` 增量推送提交并触发远程 `build` / `publish`，避免重复上传整包 `git bundle`）：
+
+```sh
+source/bin/linux-release --host <ssh目标> --root <部署根> build <版本> [--update-ops]
+source/bin/linux-release --host <ssh目标> --root <部署根> publish <版本>
+```
+
+构建只接受已提交且干净的工程（或无工作区的裸镜像仓库加精确提交 `--ref`），固定镜像身份，并在独立验证镜像中执行完整测试。运行镜像只安装运行依赖，测试工具缓存在按依赖锁文件哈希隔离的 `exactcut-validation-base` 层中，再叠加当前运行镜像代码执行低 CPU 权重（`--cpu-shares=256`）的并发回归（默认按宿主机核数与内存自动缩放，上限 8 并发；业务高峰期可用 `--validation-workers 1..4` 降速）。版本目录不可重复覆盖；测试通过封存后自动清理一次性验证标签。
 
 发布进入维护并等待已有请求和任务结束，超时退出，不强杀制作任务。切换后检查健康、环境、版本、worker，再进行已授权范围内的页面及业务验收。记录写入[线上变更索引](production-change-log.md)。健康成功不等于真实成片或交付已经成功。
 
