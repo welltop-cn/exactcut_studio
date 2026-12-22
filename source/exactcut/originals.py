@@ -3,14 +3,20 @@
 open_original streams one object to the caller. Nothing is copied or stored."""
 from __future__ import annotations
 
+import base64
+import io
+import logging
 import os
 import re
 import threading
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import diagnostics as diag
+from .errors import ValidationError
 from .runtime import CODE_ROOT, data_root, environment, protect_path, require_material_fetch, source_root
 from .source_cache import check_drama, check_episode
 
@@ -18,10 +24,15 @@ CONTENT_ROOT = 'assets'
 SOURCE_ROOT = 'tb/tbl5wK7ykMP9ZNKb'
 SOURCE_BUCKET_DEFAULT = 'aigc-us02'
 LINK_SECONDS = 900
+MAX_SRT_BUNDLE_FILES = 2000
+MAX_SRT_FILE_BYTES = 2 * 1024 * 1024
+MAX_SRT_BUNDLE_BYTES = 50 * 1024 * 1024
 SUBTITLE_LANG_CACHE_TTL = 60.0
+LOCALE = re.compile(r'[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}')
 FILE_NAME = re.compile(r'^EP0*([1-9]\d{0,2})\.mp4$', re.IGNORECASE)
 SRT_NAME = re.compile(r'^EP0*([1-9]\d{0,2})\.srt$', re.IGNORECASE)
 EPISODE_LABEL = re.compile(r'EP\s*0*([1-9]\d{0,2})', re.IGNORECASE)
+_SRT_SLOTS = threading.Semaphore(4)
 _SUBTITLE_LANG_LOCK = threading.Lock()
 _SUBTITLE_LANG_CACHE: dict[str, tuple[float, dict]] = {}
 _CREDENTIALS = (
@@ -102,18 +113,49 @@ def _episode_number(name):
     return number if number <= 500 else None
 
 
-def _choose(items):
+def _choose(items, prefix, number_of=_episode_number):
     chosen = {}
     for key, size in items:
-        number = _episode_number(key)
+        if not key.startswith(prefix) or '/' in key[len(prefix):]:
+            continue
+        number = number_of(key)
         if number is None:
             continue
-        canonical = key.rsplit('/', 1)[-1].upper() == f'EP{number}.MP4'
-        rank = (0 if canonical else 1, key)
-        current = chosen.get(number)
-        if current is None or rank < current[0]:
-            chosen[number] = (rank, key, int(size))
-    return {number: (key, size) for number, (_, key, size) in chosen.items()}
+        if number in chosen:
+            old = chosen[number][0]
+            logging.getLogger(__name__).warning('EP%d 重复，优先最短文件名：%s, %s', number, old, key)
+            if (len(old), old) <= (len(key), key):
+                continue
+        chosen[number] = (key, int(size))
+    return chosen
+
+
+def _source_files(items, prefix):
+    embedded, clean, subtitles = [], [], {}
+    for key, size in items:
+        if not key.startswith(prefix):
+            continue
+        parts = key[len(prefix):].split('/')
+        if len(parts) == 1:
+            embedded.append((key, size))
+        elif size > 0 and len(parts) == 2 and parts[0] == 'video':
+            clean.append((key, size))
+        elif (size > 0 and len(parts) == 3 and parts[0] == 'subtitle'
+              and LOCALE.fullmatch(parts[1]) and SRT_NAME.fullmatch(parts[2])):
+            subtitles.setdefault(parts[1], []).append((key, size))
+    subs = {loc: _choose(rows, f'{prefix}subtitle/{loc}/', _srt_episode_number)
+            for loc, rows in subtitles.items()}
+    return _choose(embedded, prefix), _choose(clean, prefix + 'video/'), subs
+
+
+def _catalog(drama_id, embedded, clean, subtitles, listed=None):
+    def rows(files):
+        return [{'episode': f'EP{n}', 'listed': None if listed is None else n in listed, 'bytes': files[n][1]}
+                for n in sorted(files)]
+
+    return {'drama_id': drama_id, 'episodes': rows(embedded), 'clean': {'episodes': rows(clean)},
+            'subtitles': [{'locale': loc, 'count': len(files), 'episodes': [f'EP{n}' for n in sorted(files)]}
+                          for loc, files in sorted(subtitles.items()) if files]}
 
 
 def _label_number(value):
@@ -152,13 +194,9 @@ def fetch_listed(drama_id, *, query=None):
 
 
 def assemble(drama_id, content_items, source_items, listed, *, source_gap=False):
-    content = _choose(content_items)
-    source = _choose(source_items)
-    episodes = []
-    for number in sorted(set(content) | set(source)):
-        _, size = content[number] if number in content else source[number]
-        episodes.append({'episode': f'EP{number}', 'listed': number in listed, 'bytes': size})
-    result = {'drama_id': drama_id, 'episodes': episodes}
+    content = _choose(content_items, f'{CONTENT_ROOT}/{drama_id}/video/')
+    source, clean, subs = _source_files(source_items, f'{SOURCE_ROOT}/{drama_id}/')
+    result = _catalog(drama_id, source | content, clean, subs, listed)
     if source_gap:
         result['notice'] = '源桶暂时读不到，列表只包含内容桶里的原片。'
     return result
@@ -168,49 +206,66 @@ def local_only():
     return environment() == 'development' and os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') != '1'
 
 
-def _local_files(drama_id):
-    check_drama(drama_id)
-    found = {}
-    for base, directory in (
-        (source_root(), source_root() / drama_id),
-        (data_root(), data_root() / 'projects' / drama_id / 'source' / 'videos'),
-    ):
-        # Reject links at every relative directory component, including a linked
-        # drama or project/source directory. The configured roots are protected.
-        cursor = directory
-        while cursor != base:
-            if cursor.is_symlink():
-                break
-            cursor = cursor.parent
-        else:
-            protect_path(directory)
-            for path in directory.glob('EP*.mp4'):
-                try:
-                    check_episode(path.stem)
-                except RuntimeError:
-                    continue
-                if not path.is_symlink() and path.is_file() and path.stat().st_size > 0:
-                    found.setdefault(path.stem, path)
-    return found
+def _safe_directory(base, directory):
+    cursor = base
+    for part in directory.relative_to(base).parts:
+        cursor /= part
+        if cursor.is_symlink():
+            return False
+    protect_path(directory)
+    return directory.is_dir()
 
 
-def local_original(drama_id, episode):
+def _local_index(base, directory, number_of=_episode_number):
+    if not _safe_directory(base, directory):
+        return {}
+    items = ((str(path), path.stat().st_size) for path in directory.iterdir()
+             if not path.is_symlink() and path.is_file())
+    return _choose(((key, size) for key, size in items if size > 0), str(directory) + '/', number_of)
+
+
+def _local_videos(drama_id, variant):
+    base = source_root()
+    if variant == 'clean':
+        return _local_index(base, base / drama_id / 'clean')
+
+    def embedded_number(key):
+        episode = Path(key).stem
+        try:
+            check_episode(episode)
+        except RuntimeError:
+            return None
+        return int(episode[2:]) if key.endswith('.mp4') else None
+
+    data = data_root()
+    fallback = _local_index(data, data / 'projects' / drama_id / 'source' / 'videos', embedded_number)
+    return fallback | _local_index(base, base / drama_id, embedded_number)
+
+
+def _local_subtitles(drama_id):
+    base = source_root()
+    directory = base / drama_id / 'subtitles'
+    if not _safe_directory(base, directory):
+        return {}
+    return {path.name: _local_index(base, path, _srt_episode_number)
+            for path in directory.iterdir() if LOCALE.fullmatch(path.name)}
+
+
+def local_original(drama_id, episode, variant='subtitled'):
     check_drama(drama_id)
     check_episode(episode)
-    path = _local_files(drama_id).get(episode)
-    if path is None:
+    _check_variant(variant)
+    item = _local_videos(drama_id, variant).get(int(episode[2:]))
+    if item is None:
         raise OriginalsUnavailable(404, '本地正片尚未就绪')
-    return path
+    return Path(item[0])
 
 
 def load_originals(drama_id, *, store=None, listed=None):
     if local_only():
-        files = _local_files(drama_id)
-        result = {'drama_id': drama_id, 'episodes': [
-            {'episode': episode, 'listed': None, 'bytes': files[episode].stat().st_size}
-            for episode in sorted(files, key=lambda value: int(value[2:]))
-        ]}
-        return result
+        check_drama(drama_id)
+        return _catalog(drama_id, _local_videos(drama_id, 'subtitled'), _local_videos(drama_id, 'clean'),
+                        _local_subtitles(drama_id))
     require_material_fetch()
     check_drama(drama_id)
     store = store or connect()
@@ -228,17 +283,23 @@ def load_originals(drama_id, *, store=None, listed=None):
     return assemble(drama_id, content_items, source_items, listed, source_gap=source_gap)
 
 
-def _locate(store, drama_id, number):
-    canonical = (
-        ('content', f'{CONTENT_ROOT}/{drama_id}/video/EP{number}.mp4'),
-        ('source', f'{SOURCE_ROOT}/{drama_id}/EP{number}.mp4'),
-    )
-    for role, key in canonical:
+def _check_variant(variant):
+    if variant not in ('subtitled', 'clean'):
+        raise ValidationError('无效原片类型')
+
+
+def _locate(store, drama_id, number, variant='subtitled'):
+    _check_variant(variant)
+    source = f'{SOURCE_ROOT}/{drama_id}/'
+    prefixes = [('source', source + 'video/')] if variant == 'clean' else [
+        ('content', f'{CONTENT_ROOT}/{drama_id}/video/'), ('source', source)]
+    for role, prefix in prefixes:
+        key = f'{prefix}EP{number}.mp4'
         if store.head(role, key):
             return role, key
-    for role, prefix in (('content', f'{CONTENT_ROOT}/{drama_id}/video/'), ('source', f'{SOURCE_ROOT}/{drama_id}/')):
+    for role, prefix in prefixes:
         try:
-            found = _choose(store.keys(role, prefix))
+            found = _choose(store.keys(role, prefix), prefix)
         except OriginalsUnavailable:
             continue
         if number in found and store.head(role, found[number][0]):
@@ -246,16 +307,117 @@ def _locate(store, drama_id, number):
     return None
 
 
-def sign_original(drama_id, episode, *, store=None):
+def sign_original(drama_id, episode, *, store=None, variant='subtitled'):
+    _check_variant(variant)
     require_material_fetch()
     check_drama(drama_id)
     check_episode(episode)
     store = store or connect()
-    found = _locate(store, drama_id, int(episode[2:]))
+    found = _locate(store, drama_id, int(episode[2:]), variant)
     if found is None:
         raise OriginalsUnavailable(404, '源片不存在')
     role, key = found
-    return {'url': store.sign(role, key, episode), 'expires_in': LINK_SECONDS}
+    name = f'{drama_id}_clean_{episode}' if variant == 'clean' else episode
+    return {'url': store.sign(role, key, name), 'expires_in': LINK_SECONDS}
+
+
+def _check_srt_size(size, total):
+    if size > MAX_SRT_FILE_BYTES:
+        raise ValidationError('单个字幕文件不能超过 2 MiB')
+    if total > MAX_SRT_BUNDLE_BYTES:
+        raise ValidationError('字幕总大小不能超过 50 MiB，请分批下载')
+
+
+def _read_srt(path):
+    path = Path(path)
+    if not _safe_directory(source_root(), path.parent) or path.is_symlink():
+        raise ValidationError('无效字幕路径')
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as file:
+            return file.read(MAX_SRT_FILE_BYTES + 1)
+    except OSError as exc:
+        raise OriginalsUnavailable(404, '本地字幕暂时读不到') from exc
+
+
+def _requested_episodes(value):
+    numbers = set()
+    for token in value.split(','):
+        match = re.fullmatch(r'(?:EP)?0*([1-9]\d{0,2})(?:-(?:EP)?0*([1-9]\d{0,2}))?', token.strip(), re.I)
+        if not match:
+            raise ValidationError('无效字幕集号')
+        first, last = int(match[1]), int(match[2] or match[1])
+        if first > last or last > 500:
+            raise ValidationError('无效字幕集号范围')
+        numbers.update(range(first, last + 1))
+    return sorted(numbers)
+
+
+def fetch_subtitles_bundle(drama_id, locales, episodes, fmt='json', *, store=None):
+    check_drama(drama_id)
+    if fmt not in ('json', 'zip'):
+        raise ValidationError('无效字幕格式')
+    locales = list(dict.fromkeys(loc.strip() for loc in locales.split(',')))
+    if not all(LOCALE.fullmatch(loc) for loc in locales):
+        raise ValidationError('无效字幕语种')
+    numbers = _requested_episodes(episodes)
+    if not _SRT_SLOTS.acquire(timeout=30):
+        raise OriginalsUnavailable(503, '字幕下载繁忙，请稍后重试')
+    try:
+        return _subtitle_bundle(drama_id, locales, numbers, fmt, store)
+    finally:
+        _SRT_SLOTS.release()
+
+
+def _subtitle_bundle(drama_id, locales, numbers, fmt, store):
+    if local_only():
+        store = None
+        subs = _local_subtitles(drama_id)
+    else:
+        require_material_fetch()
+        store = store or connect()
+        prefix = f'{SOURCE_ROOT}/{drama_id}/'
+        _, _, subs = _source_files(store.keys('source', prefix), prefix)
+    tasks, missing = [], []
+    listed_bytes = 0
+    for loc in locales:
+        if not subs.get(loc):
+            raise ValidationError('该剧没有所选字幕语种')
+        for n in numbers:
+            if n in subs[loc]:
+                if len(tasks) >= MAX_SRT_BUNDLE_FILES:
+                    raise ValidationError('字幕文件不能超过 2000 个，请分批下载')
+                key, size = subs[loc][n]
+                listed_bytes += size
+                _check_srt_size(size, listed_bytes)
+                tasks.append((loc, f'EP{n}', key))
+            else:
+                missing.append({'locale': loc, 'episode': f'EP{n}'})
+
+    def read(task):
+        loc, episode, key = task
+        raw = store.get_bytes('source', key) if store is not None else _read_srt(key)
+        return loc, episode, raw
+
+    files = []
+    if tasks:
+        # Limit outstanding results even if object sizes changed after listing.
+        workers = min(12, len(tasks))
+        total = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for start in range(0, len(tasks), workers):
+                for loc, episode, raw in pool.map(read, tasks[start:start + workers]):
+                    total += len(raw)
+                    _check_srt_size(len(raw), total)
+                    files.append((loc, episode, raw))
+    if fmt == 'zip':
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_STORED) as archive:
+            for loc, episode, raw in files:
+                archive.writestr(f'{drama_id}_srt/{loc}/{episode}.srt', raw)
+        return output.getvalue()
+    return {'drama_id': drama_id, 'missing': missing, 'files': [
+        {'locale': loc, 'episode': episode, 'name': episode + '.srt', 'bytes': len(raw),
+         'b64': base64.b64encode(raw).decode('ascii')} for loc, episode, raw in files]}
 
 
 class _Remote:
@@ -286,9 +448,9 @@ def _get_stream(url, start=0):
     return _Remote(response)
 
 
-def open_original(drama_id, episode, *, store=None, getter=None, start=0):
+def open_original(drama_id, episode, *, store=None, getter=None, start=0, variant='subtitled'):
     """Open the object, optionally continuing from ``start`` bytes already delivered."""
-    signed = sign_original(drama_id, episode, store=store)
+    signed = sign_original(drama_id, episode, store=store, variant=variant)
     diag.bind(upstream_url=diag.redact_url(signed['url']))
     get = getter or _get_stream
     remote = get(signed['url'], start=start) if start else get(signed['url'])
@@ -359,7 +521,7 @@ def metabase_query(sql):
 
 
 class OssPair:
-    """HEAD, list, and sign only. This object has no copy or download method."""
+    """Read-only access to original metadata, signed URLs and bounded subtitle bytes."""
 
     def __init__(self, values):
         import oss2
@@ -394,6 +556,25 @@ class OssPair:
             return found
         except Exception as exc:
             raise OriginalsUnavailable(503, '原片列表暂时读不到') from exc
+
+    def get_bytes(self, role, key, max_bytes=MAX_SRT_FILE_BYTES):
+        if not 0 <= max_bytes <= MAX_SRT_FILE_BYTES:
+            raise ValidationError('无效字幕读取上限')
+        try:
+            result = self.buckets[role].get_object(key)
+            try:
+                data = bytearray()
+                while chunk := result.read(min(65536, max_bytes + 1 - len(data))):
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        raise ValidationError('单个字幕文件不能超过 2 MiB')
+                return bytes(data)
+            finally:
+                result.resp.response.close()
+        except ValidationError:
+            raise
+        except Exception as exc:
+            raise OriginalsUnavailable(502, '字幕暂时读不到') from exc
 
     def sign(self, role, key, episode):
         disposition = f'attachment; filename="{episode}.mp4"'

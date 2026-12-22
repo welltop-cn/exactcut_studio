@@ -167,7 +167,7 @@ def test_list_and_redirect(app, tmp_path, monkeypatch):
     _draft(tmp_path, created['id'], '101606')
     monkeypatch.setattr(originals, 'load_originals', lambda drama: {
         'drama_id': drama, 'episodes': [{'episode': 'EP1', 'listed': True, 'bytes': 3}, {'episode': 'EP11', 'listed': False, 'bytes': 4}]})
-    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None: {
+    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None, variant='subtitled': {
         'url': 'https://oss.invalid/private/' + episode, 'expires_in': 900})
 
     status, _, body = call(app, 'GET', f"/api/batches/{created['id']}/originals", auth=False)
@@ -198,7 +198,7 @@ def test_missing_original_is_404_and_disabled_fetch_stays_local(app, tmp_path, m
     connection.close()
     _draft(tmp_path, created['id'], '101606')
 
-    def missing(drama, episode, store=None):
+    def missing(drama, episode, store=None, variant='subtitled'):
         raise originals.OriginalsUnavailable(404, '源片不存在')
 
     real_sign = originals.sign_original
@@ -233,7 +233,7 @@ def test_query_drama_id_overrides_the_saved_draft(app, tmp_path, monkeypatch):
         return {'drama_id': drama, 'episodes': [{'episode': 'EP1', 'listed': True, 'bytes': 3}]}
 
     monkeypatch.setattr(originals, 'load_originals', listed)
-    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None: {
+    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None, variant='subtitled': {
         'url': 'https://oss.invalid/' + drama + '/' + episode, 'expires_in': 900})
 
     status, _, body = call(app, 'GET', f"/api/batches/{created['id']}/originals?drama_id=101607")
@@ -264,7 +264,7 @@ def test_open_original_streams_and_rejects_failed_fetch(monkeypatch):
         def close(self):
             opened.append('close')
 
-    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None: {'url': 'https://oss.invalid/EP1', 'expires_in': 900})
+    monkeypatch.setattr(originals, 'sign_original', lambda drama, episode, store=None, variant='subtitled': {'url': 'https://oss.invalid/EP1', 'expires_in': 900})
     remote = originals.open_original('101606', 'EP1', getter=lambda url: opened.append(url) or Remote())
     assert b''.join(remote.iter_bytes()) == b'xyz'
     remote.close()
@@ -302,7 +302,7 @@ def test_file_stream_returns_bytes_without_redirect(app, tmp_path, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(originals, 'open_original', lambda drama, episode, store=None: Remote())
+    monkeypatch.setattr(originals, 'open_original', lambda drama, episode, store=None, variant='subtitled': Remote())
     status, response_headers, body = call(app, 'GET', f"/api/batches/{created['id']}/originals/EP1/file")
     header_map = {name.lower(): value for name, value in response_headers}
     assert status == 200
@@ -314,3 +314,139 @@ def test_file_stream_returns_bytes_without_redirect(app, tmp_path, monkeypatch):
     status, _, body = call(app, 'GET', f"/api/batches/{created['id']}/originals/EP1/other")
     assert status == 400
     assert '无效集号' in json.loads(body)['error']
+
+
+def test_recursive_listing_is_partitioned_once(monkeypatch, caplog):
+    _enable(monkeypatch)
+    root = originals.SOURCE_ROOT + '/101606/'
+    files = [('EP01.mp4', 2), ('EP1.mp4', 3), ('EP002.mp4', 4), ('ep02.MP4', 5),
+             ('a' * 32 + '/EP3.mp4', 3), ('video/EP3.mp4', 6), ('video/EP1.mp4', 7),
+             ('video/EP2.mp4', 0), ('video/sub/EP4.mp4', 5), ('subtitle/en-US/EP03.SRT', 5),
+             ('subtitle/en-US/title.txt', 5), ('subtitle/.workbuddy/EP1.srt', 2),
+             ('subtitle/ar/EP1.srt', 1), ('subtitle/ar/EP01.srt', 2), ('subtitle/ar/EP2.srt', 0),
+             ('subtitle/bad_lang/EP2.srt', 2), ('subtitle/ar/sub/EP2.srt', 5)]
+    store = FakeStore(listings={('source', root): [(root + name, size) for name, size in files]})
+    result = originals.load_originals('101606', store=store, listed={1})
+    assert store.calls == [('keys', 'content', 'assets/101606/video/'), ('keys', 'source', root)]
+    assert result['episodes'] == [{'episode': 'EP1', 'listed': True, 'bytes': 3},
+                                  {'episode': 'EP2', 'listed': False, 'bytes': 5}]
+    assert 'EP1' in caplog.text
+    assert result['clean']['episodes'] == [{'episode': 'EP1', 'listed': True, 'bytes': 7},
+                                           {'episode': 'EP3', 'listed': False, 'bytes': 6}]
+    assert result['subtitles'] == [{'locale': 'ar', 'count': 1, 'episodes': ['EP1']},
+                                   {'locale': 'en-US', 'count': 1, 'episodes': ['EP3']}]
+
+
+def test_clean_sign_uses_real_key_and_never_falls_back(monkeypatch):
+    from unittest.mock import Mock
+    from exactcut.errors import ValidationError
+
+    _enable(monkeypatch)
+    root = originals.SOURCE_ROOT + '/101606/'
+    key = root + 'video/EP01.MP4'
+    store = FakeStore(heads={('source', key): True, ('source', root + 'EP2.mp4'): True},
+                      listings={('source', root + 'video/'): [(key, 1)], ('source', root): [(key, 1)]})
+    pair = originals.OssPair.__new__(originals.OssPair)
+    bucket = Mock()
+    pair.buckets = {'source': bucket}
+    store.sign = pair.sign
+    originals.sign_original('101606', 'EP1', variant='clean', store=store)
+    bucket.sign_url.assert_called_once_with('GET', key, 900, slash_safe=True, params={
+        'response-content-disposition': 'attachment; filename="101606_clean_EP1.mp4"'})
+    with pytest.raises(originals.OriginalsUnavailable):
+        originals.sign_original('101606', 'EP2', variant='clean', store=store)
+    assert all(role == 'source' and path.startswith(root + 'video/') for _, role, path in store.calls)
+    with pytest.raises(originals.OriginalsUnavailable):
+        originals.sign_original('101606', 'EP1', store=store)
+    with pytest.raises(ValidationError):
+        originals.sign_original('101606', 'EP2', variant='other', store=store)
+
+
+def test_clean_http_redirect_and_proxy(app, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    _enable(monkeypatch)
+    batch = 'a' * 32
+    folder = w.BATCHES / batch
+    folder.mkdir(parents=True)
+    (folder / 'draft.json').write_text(json.dumps({'draft': {'drama_id': '101606'}}))
+    store = FakeStore(heads={('source', originals.SOURCE_ROOT + '/101606/video/EP1.mp4'): True})
+    monkeypatch.setattr(originals, 'connect', lambda: store)
+    remote = Mock(status=200, headers={'Content-Length': '3'})
+    remote.iter_bytes.return_value = [b'abc']
+    get = Mock(return_value=remote)
+    monkeypatch.setattr(originals, '_get_stream', get)
+    path = f'/api/batches/{batch}/originals/EP1'
+    status, headers, _ = call(app, 'GET', path + '?variant=clean')
+    assert status == 302 and dict(headers)['Location'].endswith('/101606_clean_EP1')
+    status, _, body = call(app, 'GET', path + '/file?variant=clean')
+    assert status == 200 and body == b'abc'
+    get.assert_called_once_with(dict(headers)['Location'])
+    assert call(app, 'GET', path + '?variant=other')[0] == 400
+
+
+def test_subtitle_bundle_uses_listed_keys_and_preserves_raw_bytes(monkeypatch):
+    import io
+    import zipfile
+
+    _enable(monkeypatch)
+    prefix = originals.SOURCE_ROOT + '/101606/'
+    raw = b'\xef\xbb\xbf1\r\n\xff\xfe\r\n'
+    objects = {prefix + 'subtitle/zh-Hant-TW/ep01.SRT': raw,
+               prefix + 'subtitle/zh-Hant-TW/EP3.srt': b'3', prefix + 'subtitle/ar/EP2.srt': b'ar'}
+    store = FakeStore(listings={('source', prefix): [(key, len(value)) for key, value in objects.items()]})
+    store.get_bytes = lambda role, key: objects[key]
+    bundle = originals.fetch_subtitles_bundle('101606', 'zh-Hant-TW,zh-Hant-TW', 'EP01,2-3,3', 'json', store=store)
+    assert bundle['drama_id'] == '101606'
+    assert [f['episode'] for f in bundle['files']] == ['EP1', 'EP3']
+    assert bundle['files'][0] == {'episode': 'EP1', 'name': 'EP1.srt', 'locale': 'zh-Hant-TW',
+                                  'bytes': len(raw), 'b64': base64.b64encode(raw).decode('ascii')}
+    assert bundle['missing'] == [{'episode': 'EP2', 'locale': 'zh-Hant-TW'}]
+    data = originals.fetch_subtitles_bundle('101606', 'zh-Hant-TW,ar', 'EP1,EP2', 'zip', store=store)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.namelist() == ['101606_srt/zh-Hant-TW/EP1.srt', '101606_srt/ar/EP2.srt']
+        assert archive.read(archive.namelist()[0]) == raw
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in archive.infolist())
+    for locale, episodes, fmt in [('../ar', '1', 'json'), ('de-DE', '1', 'json'), ('ar', '../1', 'zip'),
+                                  ('ar', '3-1', 'json'), ('ar', '0', 'json'), ('ar', '1', 'txt')]:
+        with pytest.raises(originals.ValidationError):
+            originals.fetch_subtitles_bundle('101606', locale, episodes, fmt, store=store)
+
+
+def test_bundle_limits_apply_before_get_and_to_actual_bytes(monkeypatch):
+    from unittest.mock import Mock
+
+    _enable(monkeypatch)
+    prefix = originals.SOURCE_ROOT + '/101606/'
+    locales = ['en', 'ja', 'ko', 'fr', 'de']
+    items = [(f'{prefix}subtitle/{loc}/EP{i}.srt', 1) for loc in locales for i in range(1, 501)]
+    store = FakeStore(listings={('source', prefix): items})
+    store.get_bytes = Mock(return_value=b'X' * (2 * 1024 * 1024))
+    with pytest.raises(originals.ValidationError, match='2000'):
+        originals.fetch_subtitles_bundle('101606', ','.join(locales), '1-500', store=store)
+    items[:] = [(key, 2 * 1024 * 1024) for key, _ in items[:26]]
+    with pytest.raises(originals.ValidationError, match='50'):
+        originals.fetch_subtitles_bundle('101606', 'en', '1-26', store=store)
+    items[0] = (items[0][0], 2 * 1024 * 1024 + 1)
+    with pytest.raises(originals.ValidationError, match='2'):
+        originals.fetch_subtitles_bundle('101606', 'en', '1', store=store)
+    store.get_bytes.assert_not_called()
+    items[:] = [(key, 1) for key, _ in items]
+    with pytest.raises(originals.ValidationError, match='50'):
+        originals.fetch_subtitles_bundle('101606', 'en', '1-26', store=store)
+
+
+def test_oss_read_stops_at_limit_even_with_short_reads():
+    from unittest.mock import Mock
+
+    pair = originals.OssPair.__new__(originals.OssPair)
+    bucket = Mock()
+    pair.buckets = {'source': bucket}
+    response = bucket.get_object.return_value
+    response.read.side_effect = [b'aa', b'bb', b'c', b'never']
+    with pytest.raises(originals.ValidationError):
+        pair.get_bytes('source', 'key', max_bytes=4)
+    assert response.read.call_count == 3
+    response.resp.response.close.assert_called_once()
+    response.read.side_effect = [b'aa', b'bb', b'']
+    assert pair.get_bytes('source', 'key', max_bytes=4) == b'aabb'

@@ -42,6 +42,11 @@ def test_editing_context_during_download_cannot_mix_sources(page, change):
         page.locator('[data-batch="second"]').click()
         page.wait_for_function("current?.id==='second'")
     assert len(pending) == 1
+    if change == 'project':
+        page.wait_for_function('!originalsDownload.running', timeout=3000)
+        assert len(requests) == 1
+        assert '已停止' in page.locator('.originals-job-text').inner_text()
+        return
     pending[0].fulfill(body=b'AAA')
     page.wait_for_function('!originalsDownload.running')
     files = page.evaluate('''async()=>{

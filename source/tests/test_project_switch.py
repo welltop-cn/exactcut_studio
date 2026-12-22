@@ -14,7 +14,7 @@ const video={dataset:{},pause(){paused++},removeAttribute(){},querySelectorAll()
 const ctx=vm.createContext({
  dirty:false,selectedId:'old',current:{id:'old'},batchCache:[],archivedView:false,
  assetKeys:'old',hookPreviews:new Map(),validationDismissed:false,prefetchTimer:0,
- previewObserver:{disconnect(){}},clearTimeout(){},cancelBatchLookups(){},
+ previewObserver:{disconnect(){}},clearTimeout(){},cancelBatchLookups(){},stopOriginalDownloads(){},
  $:id=>nodes[id]||(nodes[id]={hidden:false,textContent:'',querySelectorAll:()=>[video]}),
  document:{querySelectorAll:()=>[video]},window:{confirm:()=>true},
  api:(path,data)=>path.endsWith('/hook-previews')?Promise.resolve({jobs:[]}):data?(workspaceSaves.push(data.batch_id),Promise.resolve({})):new Promise((resolve,reject)=>pending.push({resolve,reject})),
@@ -64,7 +64,7 @@ const source=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 const nodes={},pending=[],rendered=[];
 const ctx=vm.createContext({dirty:false,selectedId:null,current:null,batchCache:[],archivedView:false,
  assetKeys:'',hookPreviews:new Map(),validationDismissed:false,prefetchTimer:0,previewObserver:null,
- clearTimeout(){},cancelBatchLookups(){},$:id=>nodes[id]||(nodes[id]={querySelectorAll:()=>[]}),window:{confirm:()=>true},
+ clearTimeout(){},cancelBatchLookups(){},stopOriginalDownloads(){},$:id=>nodes[id]||(nodes[id]={querySelectorAll:()=>[]}),window:{confirm:()=>true},
  api:(path,data)=>path.endsWith('/hook-previews')?Promise.resolve({jobs:[]}):data?Promise.resolve({}):new Promise((resolve,reject)=>pending.push({path,resolve,reject})),
  renderBatches(){},showPage(name){nodes.page=name},renderEditor(){rendered.push(ctx.current.id)},
  controls(){},renderRuntime(){},setTab(){},scheduleSourcePrefetch(){},refreshBatches:async()=>{},
@@ -299,7 +299,7 @@ const ctx=vm.createContext({AbortController,dirty:false,selectedId:null,current:
  api:(path,data,options)=>{if(!path.includes('/originals?')&&!path.endsWith('/sources'))return Promise.resolve({});
  return new Promise((resolve,reject)=>calls.push({path,data,signal:options?.signal,resolve,reject}))},
  renderBatches(){},showPage(){},renderEditor(){vm.runInContext('scheduleOriginalsLookup()',ctx)},
- renderRuntime(){},setTab(){},controls(){},stopPreviewLoads(){},restoreHookPreviews(){},refreshBatches:async()=>{},
+ renderRuntime(){},setTab(){},controls(){},stopPreviewLoads(){},stopOriginalDownloads(){},restoreHookPreviews(){},refreshBatches:async()=>{},
  localStorage:{setItem(){}},history:{replaceState(){}},showEmptyWorkspace(){},
  originalsTicket:0,refreshOriginalsPending(){},renderOriginalsList:data=>dialogPainted.push(data.marker),esc:String,
  enteredDramaId:()=>ctx.current.draft.drama_id,paintOriginalsAvailability(){},refreshTiming(){},

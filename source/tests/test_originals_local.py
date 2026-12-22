@@ -93,6 +93,7 @@ def test_local_list_uses_real_cache_and_project_fallback_without_remote_calls(ap
     put_video(tmp_path, video, 'EP11', project=True)
     put_video(tmp_path, b'', 'EP2')
     put_video(tmp_path, video, 'EP501')
+    put_video(tmp_path, video, 'EP03')  # The embedded cache still accepts only canonical names.
     status, _, body = request(app)
     assert status == 200
     result = json.loads(body)
@@ -132,7 +133,12 @@ def test_local_original_keeps_batch_authentication_and_owner_gate(app, tmp_path,
             'action': 'create', 'username': user, 'name': user, 'password': user + '-test-password',
         })
     accounts.assign(workflow.BATCHES / batch, {'username': 'alice'})
-    for suffix in ('', '/EP1', '/EP1/file'):
+    base = tmp_path / 'sources/101682'
+    (base / 'clean').mkdir()
+    (base / 'clean/EP1.mp4').write_bytes(video)
+    (base / 'subtitles/ar').mkdir(parents=True)
+    (base / 'subtitles/ar/EP1.srt').write_bytes(b'ar')
+    for suffix in ('', '/EP1', '/EP1/file', '/EP1/file?variant=clean', '/subtitles?locales=ar&episodes=1&format=zip'):
         assert request(app, suffix, auth=False)[0] == 401
         assert request(app, suffix, username='bob', password='bob-test-password')[0] == 404
         assert request(app, suffix, username='alice', password='alice-test-password')[0] == 200
@@ -181,4 +187,79 @@ def test_fetch_enabled_keeps_remote_listing_even_with_local_copy(tmp_path, monke
         ('source', 'tb/tbl5wK7ykMP9ZNKb/101682/'): [],
     })
     result = originals.load_originals('101682', store=store, listed={8})
-    assert result == {'drama_id': '101682', 'episodes': [{'episode': 'EP8', 'listed': True, 'bytes': 123}]}
+    assert result == {'drama_id': '101682', 'episodes': [{'episode': 'EP8', 'listed': True, 'bytes': 123}],
+                      'clean': {'episodes': []}, 'subtitles': []}
+
+
+def test_local_clean_and_srt_ignore_linked_files_and_directories(app, tmp_path):
+    base = put_video(tmp_path, b'embedded').parent
+    clean = base / 'clean'
+    clean.mkdir()
+    (clean / 'EP01.mp4').write_bytes(b'clean')
+    (clean / 'EP2.mp4').symlink_to(base / 'EP1.mp4')
+    subs = base / 'subtitles/ar'
+    subs.mkdir(parents=True)
+    (subs / 'EP1.srt').write_bytes(b'ar')
+    (subs / 'EP2.srt').symlink_to(base / 'EP1.mp4')
+    (subs.parent / 'de-DE').symlink_to(subs, target_is_directory=True)
+    result = json.loads(request(app)[2])
+    assert result['clean']['episodes'] == [{'episode': 'EP1', 'bytes': 5, 'listed': None}]
+    assert result['subtitles'] == [{'locale': 'ar', 'count': 1, 'episodes': ['EP1']}]
+    status, headers, body = request(app, '/EP1/file?variant=clean')
+    assert status == 200 and body == b'clean'
+    assert headers['Content-Disposition'] == 'attachment; filename="101682_clean_EP1.mp4"'
+    assert request(app, '/EP2?variant=clean')[0] == 404
+    assert request(app, '/EP1?variant=bad')[0] == 400
+    assert request(app, '/subtitles?locales=de-DE&episodes=1')[0] == 400
+    assert json.loads(request(app, '/subtitles?locales=ar&episodes=2')[2])['files'] == []
+    (subs / 'EP1.srt').write_bytes(b'x' * (2 * 1024 * 1024 + 1))
+    status, _, body = request(app, '/subtitles?locales=ar&episodes=1')
+    assert status == 400 and '2 MiB' in json.loads(body)['error']
+    clean.rename(base / 'real')
+    clean.symlink_to(base / 'real', target_is_directory=True)
+    assert request(app, '/EP1?variant=clean')[0] == 404
+
+
+def test_subtitles_http_formats_auth_and_queue(app, tmp_path, monkeypatch):
+    import io
+    import zipfile
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    path = tmp_path / 'sources/101682/subtitles/en-US/EP01.srt'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'\xef\xbb\xbf\x80\r\n')
+    url = '/subtitles?drama_id=101682&locales=en-US&episodes=1-2&format='
+    assert request(app, url + 'zip', auth=False)[0] == 401
+    status, headers, body = request(app, url + 'zip')
+    assert status == 200 and headers['Content-Type'] == 'application/zip'
+    assert headers['Content-Disposition'] == 'attachment; filename="101682_srt.zip"'
+    assert headers['Cache-Control'] == 'no-store' and headers['X-Content-Type-Options'] == 'nosniff'
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert archive.read('101682_srt/en-US/EP1.srt') == path.read_bytes()
+    assert request(app, url + 'tar')[0] == 400
+    gate = originals._SRT_SLOTS
+    for _ in range(4):
+        assert gate.acquire(blocking=False)
+    waiting = threading.Event()
+    acquire = gate.acquire
+
+    def queued(timeout):
+        assert timeout == 30
+        waiting.set()
+        return acquire(timeout=3)
+
+    monkeypatch.setattr(gate, 'acquire', queued)
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(request, app, url + 'json')
+        try:
+            assert waiting.wait(2) and not job.done()
+        finally:
+            for _ in range(4):
+                gate.release()
+        status, headers, body = job.result()
+    assert status == 200 and headers['Content-Type'].startswith('application/json')
+    assert base64.b64decode(json.loads(body)['files'][0]['b64']) == path.read_bytes()
+    monkeypatch.setattr(gate, 'acquire', Mock(return_value=False))
+    status, _, body = request(app, url + 'json')
+    assert status == 503 and '稍后重试' in json.loads(body)['error']

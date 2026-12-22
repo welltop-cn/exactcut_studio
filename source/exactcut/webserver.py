@@ -1608,25 +1608,42 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if suffix == 'originals':
                 return self.respond(200, originals.load_originals(drama_id))
+            if suffix == 'originals/subtitles':
+                fmt = self.query.get('format', ['json'])[0]
+                bundle = originals.fetch_subtitles_bundle(
+                    drama_id, self.query.get('locales', [''])[0], self.query.get('episodes', [''])[0], fmt)
+                if fmt == 'json':
+                    return self.respond(200, bundle)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/zip')
+                self.send_header('Content-Disposition', f'attachment; filename="{drama_id}_srt.zip"')
+                self.send_header('Content-Length', str(len(bundle)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                return self.wfile.write(bundle)
+            variant = self.query.get('variant', ['subtitled'])[0]
             rest = unquote(suffix.split('/', 1)[1])
             episode, _, extra = rest.partition('/')
             if not episode or extra not in ('', 'file'):
                 return self.respond(400, {'error': '无效集号'})
             if originals.local_only():
                 from .source_cache import shared_for
-                source = originals.local_original(drama_id, episode)
+                source = originals.local_original(drama_id, episode, variant=variant)
+                name = f'{drama_id}_clean_{episode}' if variant == 'clean' else episode
                 with shared_for(source):
-                    return self.stream_video(source, download_name=episode + '.mp4')
+                    return self.stream_video(source, download_name=name + '.mp4')
             if extra == 'file':
-                remote = originals.open_original(drama_id, episode)
+                remote = originals.open_original(drama_id, episode, variant=variant)
             else:
-                signed = originals.sign_original(drama_id, episode)
+                signed = originals.sign_original(drama_id, episode, variant=variant)
         except originals.OriginalsUnavailable as exc:
             return self.respond(exc.status, {'error': str(exc)})
         except RuntimeError as exc:
             return self.respond(400, {'error': str(exc)})
         if extra == 'file':
-            return self._send_original(remote, resume=lambda sent: originals.open_original(drama_id, episode, start=sent))
+            return self._send_original(remote, resume=lambda sent: originals.open_original(
+                drama_id, episode, start=sent, variant=variant))
         self.send_response(302)
         self.send_header('Location', signed['url'])
         self.send_header('Cache-Control', 'no-store')

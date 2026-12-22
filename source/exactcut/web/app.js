@@ -126,6 +126,7 @@ async function openBatch(id,{refreshList=false}={}){
  const cached=batchDetails.get(id);
  try{
   controls.editingId=null;openingBatchId=id;selectedId=id;renderBatches(batchCache);
+  if(current?.id!==id)stopOriginalDownloads();
   cancelBatchLookups();
   stopPreviewLoads();
   if(cached){displayBatch(JSON.parse(JSON.stringify(cached)));$('liveMessage').textContent='正在同步最新进度…'}
@@ -305,6 +306,7 @@ function refreshTiming(){for(const box of document.querySelectorAll('[data-timin
 function rowField(label,key,value,index){return `<div><label>${esc(label)}</label><input ${current?.media_managed&&key==='request_id'?'readonly':''} data-row="${index}" data-field="${key}" value="${esc(value)}"></div>`}
 function renderPlan(){if(!$('planBox'))return;const p=current?.plan;$('planBox').innerHTML=p?`<h2>本批次的正片准备计划</h2><p>优先获取 EP1～EP10 的实际可用正片；只有 8 集的剧按 8 集处理。${p.extra.length?`本批引用后续集数，获取上限扩展到 EP${p.episode_limit}。`:''}</p><div class="hint">剪辑必须用到</div><div class="chips">${p.required.map(ep=>`<span class="chip">${esc(ep)}</span>`).join('')||'<span class="hint">仅字卡内容</span>'}</div><p class="hint">已有正片自动去重，所需集数未到齐时会暂停制作并提示。</p>`:'<h2>正片准备计划</h2><p>修正标准化内容并保存后，将按时间线自动计算所需集数。</p>'}
 let originalsTicket=0;
+const VIDEO_CONCURRENCY=1;
 let originalsDownload={running:false,choosingDirectory:false,stopped:false,abort:null,frames:[],text:'',ratio:0};
 function originalSize(bytes){const n=Number(bytes)||0;if(n<=0)return '';if(n<1024*1024)return `${Math.max(1,Math.round(n/1024))} KB`;return `${(n/1024/1024).toFixed(n>=10*1024*1024?0:1)} MB`}
 function enteredDramaId(){const field=document.querySelector('#metadata [data-meta="drama_id"]');return String((field&&field.value)||current?.draft?.drama_id||'').trim()}
@@ -312,7 +314,12 @@ function originalUrl(episode){return appUrl('/api/batches/'+current.id+'/origina
 function originalFileUrl(episode){return appUrl('/api/batches/'+current.id+'/originals/'+encodeURIComponent(episode)+'/file?drama_id='+encodeURIComponent(enteredDramaId()))}
 function originalsEpisodes(){return [...document.querySelectorAll('#originalsBox [data-original-pick]')].map(el=>el.dataset.originalPick)}
 function originalsPicked(){return [...document.querySelectorAll('#originalsBox [data-original-pick]:checked')].map(el=>el.dataset.originalPick)}
-function refreshOriginalsSelection(){const picks=[...document.querySelectorAll('#originalsBox [data-original-pick]')],selected=picks.filter(el=>el.checked).length,all=$('originalsSelectAll');if(all){all.checked=picks.length>0&&selected===picks.length;all.indeterminate=selected>0&&selected<picks.length}const chosen=$('originalsDownloadSelected');if(chosen)chosen.disabled=originalsDownload.running||originalsDownload.choosingDirectory||selected===0;const every=$('originalsDownloadAll');if(every)every.disabled=originalsDownload.running||originalsDownload.choosingDirectory||picks.length===0;const choose=$('originalsChooseDir');if(choose)choose.disabled=originalsDownload.running||originalsDownload.choosingDirectory;const note=$('originalsSelectedCount');if(note)note.textContent=selected?`已选 ${selected} 集`:'未选择'}
+function refreshOriginalsSelection(){
+ const busy=originalsDownload.running||originalsDownload.choosingDirectory;
+ for(const el of document.querySelectorAll('#originalsBox input:not([data-unavailable]),[data-languages],#originalsRetry'))el.disabled=busy;
+ for(const el of document.querySelectorAll('[data-original-download]'))el.disabled=originalsDownload.running;
+ const zip=$('originalsZip');if(zip)zip.hidden=busy;
+ const picks=[...document.querySelectorAll('#originalsBox [data-original-pick]')],selected=picks.filter(el=>el.checked).length,all=$('originalsSelectAll');if(all){all.checked=picks.length>0&&selected===picks.length;all.indeterminate=selected>0&&selected<picks.length}const chosen=$('originalsDownloadSelected');if(chosen)chosen.disabled=busy||selected===0;const every=$('originalsDownloadAll');if(every)every.disabled=busy||picks.length===0;const choose=$('originalsChooseDir');if(choose)choose.disabled=busy;const note=$('originalsSelectedCount');if(note)note.textContent=selected?`已选 ${selected} 集`:'未选择'}
 function originalsDirSupported(){return window.isSecureContext&&typeof window.showDirectoryPicker==='function'}
 function originalsDirDb(){return new Promise((resolve,reject)=>{const request=indexedDB.open('exactcut-originals',1);request.onupgradeneeded=()=>request.result.createObjectStore('dirs');request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)})}
 function readOriginalsDir(){return originalsDirDb().then(db=>new Promise((resolve,reject)=>{const request=db.transaction('dirs','readonly').objectStore('dirs').get('save');request.onsuccess=()=>resolve(request.result||null);request.onerror=()=>reject(request.error)}))}
@@ -324,9 +331,116 @@ function originalsJob(){let el=$('originalsJob');if(el)return el;el=document.cre
 function paintOriginalsProgress(text,ratio,done){originalsDownload.text=text;originalsDownload.ratio=ratio;const inline=document.querySelector('[data-originals-progress]');if(inline)inline.textContent=text;const inlineStop=$('originalsStopInline');if(inlineStop)inlineStop.hidden=!originalsDownload.running;const job=originalsJob();job.hidden=false;job.querySelector('.originals-job-text').textContent=text;job.querySelector('.originals-job-bar span').style.width=`${Math.round(Math.max(0,Math.min(1,ratio||0))*100)}%`;const stop=job.querySelector('#originalsStop');stop.textContent=done?'关闭':'停止'}
 function restoreOriginalsProgress(){if(!originalsDownload.text)return;const inline=document.querySelector('[data-originals-progress]');if(inline)inline.textContent=originalsDownload.text;const inlineStop=$('originalsStopInline');if(inlineStop)inlineStop.hidden=!originalsDownload.running;const job=$('originalsJob');if(originalsDownload.running||(job&&!job.hidden))paintOriginalsProgress(originalsDownload.text,originalsDownload.ratio,!originalsDownload.running)}
 function stopOriginalDownloads(){if(!originalsDownload.running)return;originalsDownload.stopped=true;const abort=originalsDownload.abort;abort?.abort();for(const frame of originalsDownload.frames)frame.remove();originalsDownload.frames=[];if(abort)return;originalsDownload.running=false;refreshOriginalsSelection();paintOriginalsProgress('已停止。',originalsDownload.ratio,true)}
-async function writeOriginalFile(dir,drama,episode,expected,onProgress,sourceUrl=originalFileUrl(episode)){const folder=await dir.getDirectoryHandle(String(drama),{create:true});const name=episode+'.mp4';try{const existing=await folder.getFileHandle(name);const file=await existing.getFile();if(expected>0&&file.size===expected)return 'cached'}catch(error){if(error?.name!=='NotFoundError')throw error}if(originalsDownload.stopped){const error=new Error('已停止');error.name='AbortError';throw error}const handle=await folder.getFileHandle(name,{create:true});const writable=await handle.createWritable();let response;try{response=await fetch(sourceUrl,{cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer',signal:originalsDownload.abort.signal})}catch(error){await writable.abort().catch(()=>{});throw error}if(!response.ok||!response.body){let message='保存失败';try{message=(await response.json()).error||message}catch{}await writable.abort().catch(()=>{});throw Error(message)}const reader=response.body.getReader();const total=Number(response.headers.get('Content-Length'))||expected;let received=0;try{while(true){if(originalsDownload.stopped){const error=new Error('已停止');error.name='AbortError';throw error}const step=await reader.read();if(step.done)break;await writable.write(step.value);received+=step.value.byteLength;onProgress(received,total)}if((total>0&&received!==total)||(expected>0&&received!==expected))throw Error('这集原片下载异常，请刷新原片列表后重新下载')}catch(error){await reader.cancel().catch(()=>{});await writable.abort().catch(()=>{});throw error}await writable.close();return 'saved'}
-function startBrowserOriginalDownloads(list){originalsDownload.running=true;originalsDownload.stopped=false;originalsDownload.frames=[];refreshOriginalsSelection();for(const episode of list){const frame=document.createElement('iframe');frame.setAttribute('aria-hidden','true');frame.referrerPolicy='no-referrer';frame.style.cssText='position:fixed;left:0;top:0;width:0;height:0;border:0';frame.src=originalUrl(episode);document.body.appendChild(frame);originalsDownload.frames.push(frame);setTimeout(()=>frame.remove(),120000)}paintOriginalsProgress(list.length===1?`${list[0]} 已开始下载。`:`${list.length} 集已逐个开始，每集单独保存。`,1,false);toast(list.length===1?`开始下载 ${list[0]}`:`开始逐集下载 ${list.length} 集`);setTimeout(()=>{if(!originalsDownload.running)return;originalsDownload.running=false;refreshOriginalsSelection();paintOriginalsProgress(originalsDownload.stopped?'已停止。':originalsDownload.text,1,true)},1500)}
-async function startOriginalDownloads(episodes){const list=[...new Set(episodes)].filter(Boolean);if(!list.length){toast('请先选择要下载的集',true);return}if(!current)return;if(originalsDownload.running||originalsDownload.choosingDirectory){toast('正在处理下载，请稍候',true);return}if(!originalsDirSupported()){startBrowserOriginalDownloads(list);return}const drama=enteredDramaId(),files=list.map(episode=>({episode,expected:originalBytes(episode),url:originalFileUrl(episode)}));let dir;originalsDownload.choosingDirectory=true;refreshOriginalsSelection();try{dir=await ensureOriginalsDir(false)}catch(error){if(error?.name==='AbortError')return;toast('请允许选择保存目录',true);return}finally{originalsDownload.choosingDirectory=false;refreshOriginalsSelection()}originalsDownload.running=true;originalsDownload.stopped=false;originalsDownload.abort=new AbortController();originalsDownload.frames=[];refreshOriginalsSelection();let saved=0,skipped=0,stopped=false;try{for(let index=0;index<list.length;index++){if(originalsDownload.stopped){stopped=true;break}const {episode,expected,url}=files[index];paintOriginalsProgress(`正在保存 ${episode}（${index+1}/${list.length}）到 ${dir.name}/${drama}`,index/list.length,false);try{const outcome=await writeOriginalFile(dir,drama,episode,expected,(received,total)=>{const fileRatio=total?received/total:0;paintOriginalsProgress(`正在保存 ${episode}（${index+1}/${list.length}）${originalSize(received)}${total?` / ${originalSize(total)}`:''}，到 ${dir.name}/${drama}`,(index+fileRatio)/list.length,false)},url);if(outcome==='cached')skipped++;else saved++}catch(error){if(originalsDownload.stopped||error?.name==='AbortError'){stopped=true;break}throw error}}const summary=stopped?`已停止。已写入 ${saved} 集到「${dir.name}/${drama}」。`:`已保存到「${dir.name}/${drama}」。新写入 ${saved} 集${skipped?`，已有 ${skipped} 集跳过`:''}。`;paintOriginalsProgress(summary,stopped?saved/list.length:1,true);toast(stopped?`已停止，已写入 ${saved} 集`:saved?`已保存 ${saved} 集到「${dir.name}/${drama}」`:`「${dir.name}/${drama}」里已有这些集`)}catch(error){const message=error?.name==='NotFoundError'?'之前选的保存目录已经不在了，请点「选择目录」再选一次。':(error.message||'保存失败');paintOriginalsProgress(message,originalsDownload.ratio,true);toast(message,true)}finally{originalsDownload.running=false;originalsDownload.abort=null;refreshOriginalsSelection();refreshOriginalsDirLabel();const inlineStop=$('originalsStopInline');if(inlineStop)inlineStop.hidden=true}}
+async function writeOriginalFile(dir,drama,episode,expected,onProgress,sourceUrl=originalFileUrl(episode),clean=false){const root=await dir.getDirectoryHandle(String(drama),{create:true});const folder=clean?await root.getDirectoryHandle('video',{create:true}):root;const name=episode+'.mp4';try{const existing=await folder.getFileHandle(name);const file=await existing.getFile();if(expected>0&&file.size===expected)return 'cached'}catch(error){if(error?.name!=='NotFoundError')throw error}if(originalsDownload.stopped){const error=new Error('已停止');error.name='AbortError';throw error}const handle=await folder.getFileHandle(name,{create:true});const writable=await handle.createWritable();let response;try{response=await fetch(sourceUrl,{cache:'no-store',credentials:'same-origin',referrerPolicy:'no-referrer',signal:originalsDownload.abort.signal})}catch(error){await writable.abort().catch(()=>{});throw error}if(!response.ok||!response.body){let message='保存失败';try{message=(await response.json()).error||message}catch{}await writable.abort().catch(()=>{});throw Error(message)}const reader=response.body.getReader();const total=Number(response.headers.get('Content-Length'))||expected;let received=0;try{while(true){if(originalsDownload.stopped){const error=new Error('已停止');error.name='AbortError';throw error}const step=await reader.read();originalsDownload.abort.signal.throwIfAborted();if(step.done)break;await writable.write(step.value);received+=step.value.byteLength;onProgress(received,total)}if((total>0&&received!==total)||(expected>0&&received!==expected))throw Error('这集原片下载异常，请刷新原片列表后重新下载')}catch(error){await reader.cancel().catch(()=>{});await writable.abort().catch(()=>{});throw error}await writable.close();return 'saved'}
+function startBrowserOriginalDownloads(list,clean,zip){
+ const urls=list.map(ep=>originalUrl(ep)+(clean?'&variant=clean':''));
+ const frames=[];
+ Object.assign(originalsDownload,{running:true,stopped:false,frames});
+ refreshOriginalsSelection();
+ if(zip){
+  paintOriginalsProgress('正在下载字幕 (.zip)',0,false);
+  frames.push(originalDownloadFrame(zip));
+ }
+ function next(index){
+  if(frames!==originalsDownload.frames||originalsDownload.stopped)return;
+  if(clean){
+   paintOriginalsProgress(`正在下载无字幕视频 (${index+1}/${list.length})`,index/list.length,false);
+   frames.push(originalDownloadFrame(urls[index]));
+   if(index+1<list.length){setTimeout(()=>next(index+1),150);return}
+  }else for(const url of urls)frames.push(originalDownloadFrame(url));
+  const message=list.length===1?`${list[0]} 已开始下载。`:`${list.length} 集已逐个开始，每集单独保存。`;
+  paintOriginalsProgress(message,1,false);toast(list.length===1?`开始下载 ${list[0]}`:`开始逐集下载 ${list.length} 集`);
+  setTimeout(()=>{
+   if(frames!==originalsDownload.frames)return;
+   originalsDownload.running=false;refreshOriginalsSelection();paintOriginalsProgress(message,1,true);
+  },1500);
+ }
+ if(zip)setTimeout(()=>next(0),150);else next(0);
+}
+function originalDownloadFrame(url){
+ const frame=document.createElement('iframe');frame.setAttribute('aria-hidden','true');frame.referrerPolicy='no-referrer';
+ frame.style.cssText='position:fixed;left:0;top:0;width:0;height:0;border:0';frame.src=url;
+ document.body.appendChild(frame);setTimeout(()=>frame.remove(),120000);return frame;
+}
+function selectedOriginalLanguages(){return [...document.querySelectorAll('[data-original-language]:checked')].map(el=>el.value)}
+function originalSubtitlePath(batch,drama,episodes,locales,format){
+ const query=new URLSearchParams({drama_id:drama,episodes:episodes.map(ep=>ep.slice(2)).join(','),locales:locales.join(','),format});
+ return `/api/batches/${batch}/originals/subtitles?${query}`;
+}
+async function saveOriginalSubtitles(dir,batch,drama,list,locales,signal){
+ const root=await dir.getDirectoryHandle(drama,{create:true});
+ const folder=await root.getDirectoryHandle('subtitle',{create:true});
+ const groups=list.length===1?[locales]:locales.map(loc=>[loc]);
+ for(const [index,group] of groups.entries()){
+  signal.throwIfAborted();
+  paintOriginalsProgress(`正在下载字幕 (${list.length===1?locales.length:index+1}/${locales.length} 语种)`,index/groups.length,false);
+  const bundle=await api(originalSubtitlePath(batch,drama,list,group,'json'),undefined,{signal});
+  for(const f of bundle.files){
+   signal.throwIfAborted();
+   if(!group.includes(f.locale)||!list.includes(f.episode)||f.name!==f.episode+'.srt')throw Error('字幕文件不匹配，请刷新原片列表');
+   const sub=await folder.getDirectoryHandle(f.locale,{create:true});
+   const handle=await sub.getFileHandle(f.name,{create:true});
+   const writable=await handle.createWritable();
+   try{
+    const bytes=Uint8Array.from(atob(f.b64),c=>c.charCodeAt(0));
+    if(bytes.byteLength!==f.bytes)throw Error('字幕文件大小异常，请重试');
+    signal.throwIfAborted();
+    await writable.write(bytes);
+    signal.throwIfAborted();
+    await writable.close();
+   }catch(error){await writable.abort().catch(()=>{});throw error}
+  }
+ }
+}
+async function startOriginalDownloads(episodes){
+ const list=[...new Set(episodes)].filter(Boolean);
+ if(!list.length){toast('请先选择要下载的集',true);return}
+ if(!current)return;
+ if(originalsDownload.running||originalsDownload.choosingDirectory){toast('正在处理下载，请稍候',true);return}
+ const batch=current.id,drama=enteredDramaId(),clean=document.querySelector('[name=originalVariant]:checked')?.value==='clean';
+ const locales=selectedOriginalLanguages();
+ if(!originalsDirSupported()){
+  const zip=clean&&locales.length?appUrl(originalSubtitlePath(batch,drama,list,locales,'zip')):null;
+  startBrowserOriginalDownloads(list,clean,zip);return;
+ }
+ const files=list.map(episode=>({episode,expected:originalBytes(episode),url:originalFileUrl(episode)+(clean?'&variant=clean':'')}));
+ let dir;
+ originalsDownload.choosingDirectory=true;refreshOriginalsSelection();
+ try{dir=await ensureOriginalsDir(false)}
+ catch(error){if(error?.name!=='AbortError')toast('请允许选择保存目录',true);return}
+ finally{originalsDownload.choosingDirectory=false;refreshOriginalsSelection()}
+ if(batch!==current?.id||batch!==selectedId)return;
+ const controller=new AbortController(),signal=controller.signal;
+ Object.assign(originalsDownload,{running:true,stopped:false,abort:controller,frames:[]});
+ refreshOriginalsSelection();
+ let saved=0,skipped=0;
+ const target=dir.name+'/'+drama+(clean?'/video':'');
+ async function save({episode,expected,url},index){
+  signal.throwIfAborted();
+  const title=clean?`正在下载无字幕视频 (${index+1}/${list.length})`:`正在保存 ${episode}（${index+1}/${list.length}）`;
+  paintOriginalsProgress(`${title} 到 ${target}`,index/list.length,false);
+  const outcome=await writeOriginalFile(dir,drama,episode,expected,(received,total)=>{
+   const ratio=total?received/total:0;
+   paintOriginalsProgress(`${title} ${originalSize(received)}${total?` / ${originalSize(total)}`:''}，到 ${target}`,(index+ratio)/list.length,false);
+  },url,clean);
+  if(outcome==='cached')skipped++;else saved++;
+ }
+ try{
+  if(clean&&locales.length)await saveOriginalSubtitles(dir,batch,drama,list,locales,signal);
+  for(let i=0;i<files.length;i+=VIDEO_CONCURRENCY){
+   await Promise.all(files.slice(i,i+VIDEO_CONCURRENCY).map((file,j)=>save(file,i+j)));
+  }
+  signal.throwIfAborted();
+  paintOriginalsProgress(`已保存到「${target}」。新写入 ${saved} 集${skipped?`，已有 ${skipped} 集跳过`:''}。`,1,true);
+  toast(saved?`已保存 ${saved} 集到「${target}」`:`「${target}」里已有这些集`);
+ }catch(error){
+  const message=signal.aborted?`已停止。已写入 ${saved} 集到「${target}」。`:error?.name==='NotFoundError'?'之前选的保存目录已经不在了，请点「选择目录」再选一次。':(error.message||'保存失败');
+  paintOriginalsProgress(message,originalsDownload.ratio,true);toast(message,!signal.aborted);
+ }finally{
+  originalsDownload.running=false;originalsDownload.abort=null;refreshOriginalsSelection();refreshOriginalsDirLabel();
+  const inlineStop=$('originalsStopInline');if(inlineStop)inlineStop.hidden=true;
+ }
+}
 function refreshOriginalsPending(){const note=document.querySelector('[data-originals-pending]');if(!note)return;note.hidden=String(current?.draft?.drama_id||'').trim()===($('originalsBox')?.dataset.drama||'')}
 let originalsController=null;
 // 切项目主动取消的请求带这个原因，诊断脚本据此不记为 network_error。
@@ -343,13 +457,44 @@ function episodeNumbers(labels){return labels.map(label=>Number(String(label).re
 function episodeSpan(labels){const numbers=episodeNumbers(labels);if(!numbers.length)return '';const contiguous=numbers.every((number,index)=>index===0||number===numbers[index-1]+1);if(contiguous)return numbers.length===1?`EP${numbers[0]}`:`EP${numbers[0]}–EP${numbers[numbers.length-1]}`;if(numbers.length<=8)return numbers.map(number=>'EP'+number).join('、');return numbers.slice(0,6).map(number=>'EP'+number).join('、')+` 等 ${numbers.length} 集`}
 function draftEpisodeLabels(){const found=new Set();const add=value=>{const text=String(value||'').replace(/^ep/i,'').trim();if(/^[1-9]\d{0,2}$/.test(text))found.add(Number(text))};for(const row of current?.draft?.rows||[]){for(const clip of row.clips||[])add(clip.episode);for(const plot of row.composition?.plots||[])add(plot.episode)}return [...found].sort((a,b)=>a-b).map(number=>'EP'+number)}
 function missingDraftEpisodes(){if(originalsLookup.status!=='ready'||originalsLookup.notice)return [];const present=new Set(originalsLookup.episodes);return draftEpisodeLabels().filter(label=>!present.has(label))}
-function originalsStatusText(){if(originalsLookup.status==='loading')return '正在检查阿里云原片…';if(originalsLookup.status==='error')return '原片列表暂时读不到';if(originalsLookup.status==='missing')return '物料库里暂未找到这部剧的原片';if(originalsLookup.status==='ready'){const missing=missingDraftEpisodes();let text=`有 ${originalsLookup.episodes.length} 集原片（${episodeSpan(originalsLookup.episodes)}）`;if(missing.length)text+=`。时间线里的 ${missing.join('、')} 不在物料库`;if(originalsLookup.notice)text+=`。${originalsLookup.notice}`;return text}return ''}
-function paintOriginalsAvailability(){const button=$('originalsOpen'),note=$('originalsStatus'),box=$('originalsLookup'),retry=$('originalsLookupRetry');if(!button||!note||!box)return;const drama=enteredDramaId(),currentLookup=originalsLookup.batchId===current?.id&&originalsLookup.drama===drama;button.disabled=!(currentLookup&&originalsLookup.status==='ready'&&originalsLookup.episodes.length);button.textContent='下载原片';const text=currentLookup?originalsStatusText():'';note.textContent=text;box.hidden=!text;box.className='originals-lookup'+(currentLookup&&(originalsLookup.status==='missing'||originalsLookup.status==='error'||missingDraftEpisodes().length)?' missing':'');if(retry)retry.hidden=!(currentLookup&&originalsLookup.status==='error')}
-function rememberOriginals(batchId,drama,data){const rows=(Array.isArray(data.episodes)?data.episodes:[]).filter(item=>item&&item.episode).map(item=>({episode:String(item.episode),listed:item.listed===null?null:!!item.listed,bytes:Number(item.bytes)||0}));const uncertain=!rows.length&&!!data.notice;const status=rows.length?'ready':uncertain?'error':'missing';originalsLookup.batchId=batchId;originalsLookup.drama=drama;originalsLookup.status=status;originalsLookup.episodes=rows.map(item=>item.episode);originalsLookup.notice=rows.length?(data.notice||''):'';originalsLookup.catalog=status==='ready'?{drama_id:data.drama_id||drama,episodes:rows,notice:data.notice||''}:null;paintOriginalsAvailability()}
+function originalsStatusText(){if(originalsLookup.status==='loading')return '正在检查阿里云原片…';if(originalsLookup.status==='error')return '原片列表暂时读不到';if(originalsLookup.status==='missing')return '物料库里暂未找到这部剧的原片';if(originalsLookup.status==='ready'){if(!originalsLookup.episodes.length)return '仅有无字幕视频';const missing=missingDraftEpisodes();let text=`有 ${originalsLookup.episodes.length} 集原片（${episodeSpan(originalsLookup.episodes)}）`;if(missing.length)text+=`。时间线里的 ${missing.join('、')} 不在物料库`;if(originalsLookup.notice)text+=`。${originalsLookup.notice}`;return text}return ''}
+function paintOriginalsAvailability(){const button=$('originalsOpen'),note=$('originalsStatus'),box=$('originalsLookup'),retry=$('originalsLookupRetry');if(!button||!note||!box)return;const drama=enteredDramaId(),currentLookup=originalsLookup.batchId===current?.id&&originalsLookup.drama===drama;button.disabled=!(currentLookup&&originalsLookup.status==='ready');button.textContent='下载原片';const text=currentLookup?originalsStatusText():'';note.textContent=text;box.hidden=!text;box.className='originals-lookup'+(currentLookup&&(originalsLookup.status==='missing'||originalsLookup.status==='error'||missingDraftEpisodes().length)?' missing':'');if(retry)retry.hidden=!(currentLookup&&originalsLookup.status==='error')}
+function rememberOriginals(batchId,drama,data){const rows=(Array.isArray(data.episodes)?data.episodes:[]).filter(item=>item&&item.episode).map(item=>({episode:String(item.episode),listed:item.listed===null?null:!!item.listed,bytes:Number(item.bytes)||0}));const available=rows.length||data.clean?.episodes?.length;const uncertain=!available&&!!data.notice;const status=available?'ready':uncertain?'error':'missing';originalsLookup.batchId=batchId;originalsLookup.drama=drama;originalsLookup.status=status;originalsLookup.episodes=rows.map(item=>item.episode);originalsLookup.notice=rows.length?(data.notice||''):'';originalsLookup.catalog=status==='ready'?{...data,drama_id:data.drama_id||drama,episodes:rows,notice:data.notice||''}:null;paintOriginalsAvailability()}
 function beginOriginalsLookup(){originalsLookupTimer=0;if(!current)return;const drama=enteredDramaId(),batchId=current.id;if(!validDramaId(drama))return;originalsController?.abort(navigationAbort());const controller=new AbortController();originalsController=controller;const ticket=++originalsLookup.ticket;originalsLookup={ticket,batchId,drama,status:'loading',episodes:[],notice:'',catalog:null};paintOriginalsAvailability();api('/api/batches/'+batchId+'/originals?drama_id='+encodeURIComponent(drama),undefined,{signal:controller.signal}).then(data=>{if(controller.signal.aborted||ticket!==originalsLookup.ticket||selectedId!==batchId||current?.id!==batchId||enteredDramaId()!==drama)return;rememberOriginals(batchId,drama,data)}).catch(()=>{if(controller.signal.aborted||ticket!==originalsLookup.ticket||selectedId!==batchId||current?.id!==batchId||enteredDramaId()!==drama)return;originalsLookup.status='error';originalsLookup.episodes=[];originalsLookup.notice='';originalsLookup.catalog=null;paintOriginalsAvailability()})}
 function scheduleOriginalsLookup(force=false){if(!current)return;const drama=enteredDramaId(),batchId=current.id;if(!validDramaId(drama)){clearTimeout(originalsLookupTimer);originalsLookupTimer=0;originalsLookup={ticket:++originalsLookup.ticket,batchId,drama:'',status:'idle',episodes:[],notice:'',catalog:null};paintOriginalsAvailability();return}if(!force&&originalsLookup.batchId===batchId&&originalsLookup.drama===drama&&['loading','ready','missing','error'].includes(originalsLookup.status)){clearTimeout(originalsLookupTimer);originalsLookupTimer=0;paintOriginalsAvailability();return}const navigation=originalsLookup.batchId!==batchId;if(force){clearTimeout(originalsLookupTimer);originalsLookupTimer=0;beginOriginalsLookup();return}if(originalsLookupTimer&&originalsLookup.batchId===batchId&&originalsLookup.drama===drama&&originalsLookup.status==='idle'){paintOriginalsAvailability();return}clearTimeout(originalsLookupTimer);originalsLookup={ticket:++originalsLookup.ticket,batchId,drama,status:'idle',episodes:[],notice:'',catalog:null};paintOriginalsAvailability();originalsLookupTimer=setTimeout(beginOriginalsLookup,navigation?150:600)}
-function renderOriginalsList(data){const box=$('originalsBox');if(!box||!current)return;const drama=data.drama_id||enteredDramaId();const episodes=Array.isArray(data.episodes)?data.episodes:[];box.dataset.key=current.id+':'+drama;box.dataset.state='ready';box.dataset.drama=drama;const saveAction=ep=>originalsDirSupported()?`<button type="button" class="quiet" data-original-download="${esc(ep.episode)}">下载</button>`:`<a href="${esc(originalUrl(ep.episode))}" target="_blank" rel="noopener" referrerpolicy="no-referrer">下载</a>`;const rows=episodes.length?episodes.map(ep=>`<div class="original-row" data-bytes="${Number(ep.bytes)||0}"><label><input type="checkbox" data-original-pick="${esc(ep.episode)}"><strong>${esc(ep.episode)}</strong></label>${ep.listed===false?'<span class="badge unlisted">未上架</span>':''}${originalSize(ep.bytes)?`<span class="hint">${esc(originalSize(ep.bytes))}</span>`:''}${saveAction(ep)}</div>`).join(''):'<p class="hint">阿里云上还没有这部剧的原片。</p>';const toolbar=episodes.length?`<div class="originals-actions"><label class="originals-all"><input type="checkbox" id="originalsSelectAll">全选</label><span class="hint" id="originalsSelectedCount">未选择</span><button type="button" class="secondary" id="originalsChooseDir">选择目录</button><button type="button" class="secondary" id="originalsDownloadSelected" disabled>下载所选</button><button type="button" id="originalsDownloadAll">下载全部</button></div><p class="hint" id="originalsDirLabel"></p><div class="originals-progress-line"><p class="hint" data-originals-progress></p><button type="button" class="secondary" id="originalsStopInline" hidden>停止</button></div>`:'';box.innerHTML=`<div class="row"><p class="hint">剧 ${esc(data.drama_id||drama)}。每集保存为单独文件，同大小的已有文件会跳过。</p><button type="button" class="secondary" id="originalsRetry">刷新</button></div>${data.notice?`<p class="notice warning">${esc(data.notice)}</p>`:''}<p class="hint" data-originals-pending hidden>剧号已修改，刷新后按新剧号更新列表。</p>${toolbar}${rows}`;refreshOriginalsPending();refreshOriginalsSelection();refreshOriginalsDirLabel();restoreOriginalsProgress()}
-function openOriginals(){if(!current)return;const drama=enteredDramaId();if(!validDramaId(drama)){toast('请先填写有效剧号',true);return}if($('originalsOpen')?.disabled)return;$('originalsDialog').showModal();loadOriginals()}
+const originalLanguageNames={'en-US':'英语','ja-JP':'日语','ko-KR':'韩语','de-DE':'德语','es-ES':'西语','fr-FR':'法语','it-IT':'意语','pt-PT':'葡语'};
+const originalLanguageKey='exactcut.originals.languages';
+function originalPreferences(){try{return JSON.parse(localStorage.getItem(originalLanguageKey))||{}}catch{return {}}}
+function rememberOriginalLanguages(action){
+ const unchecked=new Set(originalPreferences().unchecked||[]);
+ for(const el of document.querySelectorAll('[data-original-language]')){
+  if(action)el.checked=action==='all';
+  if(el.checked)unchecked.delete(el.value);else unchecked.add(el.value);
+ }
+ try{localStorage.setItem(originalLanguageKey,JSON.stringify({unchecked:[...unchecked],cleared:action==='none'}))}catch{}
+}
+function originalLanguages(data,episodes){
+ const subs=data.subtitles||[];
+ if(!subs.length)return '<p class="hint">该剧暂无多语言 SRT，仅下载无字幕视频</p>';
+ const prefs=originalPreferences(),unchecked=new Set(prefs.unchecked||[]);
+ if(!prefs.cleared&&subs.every(s=>unchecked.has(s.locale)))unchecked.clear();
+ const labels=subs.map(({locale,episodes:available})=>{
+  const present=new Set(available),missing=episodes.filter(ep=>!present.has(ep.episode)).length;
+  return `<label><input type="checkbox" data-original-language value="${esc(locale)}" ${unchecked.has(locale)?'':'checked'}>${esc(originalLanguageNames[locale]||locale)}${missing?` <span class="hint">缺 ${missing} 集</span>`:''}</label>`;
+ }).join('');
+ return `<div class="original-languages"><div class="originals-actions">SRT 语种<button type="button" class="quiet" data-languages="all">全选</button><button type="button" class="quiet" data-languages="none">清空</button>${originalsDirSupported()?'':'<a href="#" id="originalsZip">仅下载字幕 (.zip)</a>'}</div><div class="original-options">${labels}</div></div>`;
+}
+function renderOriginalsList(data,clean=false){const box=$('originalsBox');if(!box||!current)return;const drama=data.drama_id||enteredDramaId();const episodes=(clean?data.clean.episodes:data.episodes)||[];
+ const modes=`<div class="original-options"><label><input type="radio" name="originalVariant" value="subtitled" ${clean?'':'checked'}>内嵌字幕视频</label><label><input type="radio" name="originalVariant" value="clean" ${clean?'checked':''} ${data.clean?.episodes?.length?'':'disabled data-unavailable'}>无字幕视频+SRT</label></div>
+ ${!data.clean?.episodes?.length?'<p class="hint">该剧暂无无字幕视频与多语言 SRT</p>':clean?originalLanguages(data,episodes):''}`;
+ box.dataset.key=current.id+':'+drama;box.dataset.state='ready';box.dataset.drama=drama;
+ const directory=originalsDirSupported();
+ const hint=directory?(clean?'视频保存到 video/，同大小会跳过；字幕保存到 subtitle/语种/，每次覆盖。':'每集保存为单独文件，同大小的已有文件会跳过。'):'';
+ const saveAction=ep=>clean||directory?`<button type="button" class="quiet" data-original-download="${esc(ep.episode)}">下载</button>`:`<a href="${esc(originalUrl(ep.episode))}" target="_blank" rel="noopener" referrerpolicy="no-referrer">下载</a>`;
+ const rows=episodes.length?episodes.map(ep=>`<div class="original-row" data-bytes="${Number(ep.bytes)||0}"><label><input type="checkbox" data-original-pick="${esc(ep.episode)}"><strong>${esc(ep.episode)}</strong></label>${ep.listed===false?'<span class="badge unlisted">未上架</span>':''}${originalSize(ep.bytes)?`<span class="hint">${esc(originalSize(ep.bytes))}</span>`:''}${saveAction(ep)}</div>`).join(''):'<p class="hint">该剧暂无内嵌字幕视频。</p>';
+ const toolbar=episodes.length?`<div class="originals-actions"><label class="originals-all"><input type="checkbox" id="originalsSelectAll">全选</label><span class="hint" id="originalsSelectedCount">未选择</span>${directory?'<button type="button" class="secondary" id="originalsChooseDir">选择目录</button>':''}<button type="button" class="secondary" id="originalsDownloadSelected" disabled>下载所选</button><button type="button" id="originalsDownloadAll">下载全部</button></div><p class="hint" id="originalsDirLabel"></p><div class="originals-progress-line"><p class="hint" data-originals-progress></p><button type="button" class="secondary" id="originalsStopInline" hidden>停止</button></div>`:'';
+ box.innerHTML=`<div class="row"><p class="hint">剧 ${esc(drama)}。${hint}</p><button type="button" class="secondary" id="originalsRetry">刷新</button></div>${modes}${data.notice?`<p class="notice warning">${esc(data.notice)}</p>`:''}<p class="hint" data-originals-pending hidden>剧号已修改，刷新后按新剧号更新列表。</p>${toolbar}${rows}`;refreshOriginalsPending();refreshOriginalsSelection();refreshOriginalsDirLabel();restoreOriginalsProgress()}
+function openOriginals(){if(!current)return;const drama=enteredDramaId();if(!validDramaId(drama)){toast('请先填写有效剧号',true);return}if($('originalsOpen')?.disabled)return;$('originalsDialog').showModal();if(!originalsDownload.running&&!originalsDownload.choosingDirectory)$('originalsBox').dataset.key='';loadOriginals()}
 function loadOriginals(force=false){const box=$('originalsBox');if(!box||!current)return;const drama=enteredDramaId();refreshOriginalsPending();if(!validDramaId(drama)){box.dataset.key='';box.dataset.state='';box.innerHTML='<p class="hint">填写有效剧号后，可以下载这部剧在阿里云上的原片。</p>';return}const key=current.id+':'+drama;if(!force&&box.dataset.key===key&&(box.dataset.state==='ready'||box.dataset.state==='loading'))return;const cached=!force&&originalsLookup.batchId===current.id&&originalsLookup.drama===drama&&originalsLookup.status==='ready'&&originalsLookup.catalog;if(cached){renderOriginalsList(originalsLookup.catalog);return}originalsController?.abort(navigationAbort());const controller=new AbortController();originalsController=controller;const batchId=current.id,ticket=++originalsLookup.ticket;originalsLookup={ticket,batchId,drama,status:'loading',episodes:[],notice:'',catalog:null};paintOriginalsAvailability();box.dataset.key=key;box.dataset.state='loading';const listTicket=++originalsTicket;box.innerHTML='<p class="hint">正在读取阿里云上的原片…</p>';api('/api/batches/'+batchId+'/originals?drama_id='+encodeURIComponent(drama),undefined,{signal:controller.signal}).then(data=>{if(controller.signal.aborted||ticket!==originalsLookup.ticket||listTicket!==originalsTicket||box.dataset.key!==key||selectedId!==batchId||current?.id!==batchId||enteredDramaId()!==drama)return;if(ticket===originalsLookup.ticket&&current?.id===batchId&&enteredDramaId()===drama)rememberOriginals(batchId,drama,data);renderOriginalsList(data)}).catch(e=>{if(controller.signal.aborted||ticket!==originalsLookup.ticket||listTicket!==originalsTicket||box.dataset.key!==key||selectedId!==batchId||current?.id!==batchId||enteredDramaId()!==drama)return;if(ticket===originalsLookup.ticket&&current?.id===batchId&&enteredDramaId()===drama){originalsLookup.status='error';originalsLookup.episodes=[];originalsLookup.notice='';originalsLookup.catalog=null;paintOriginalsAvailability()}box.dataset.state='error';box.innerHTML=`<p class="hint">${esc(e.message)}</p><button type="button" class="secondary" id="originalsRetry">重试</button>`})}
 let validationDismissed=false;
 const validationTargets=new WeakMap();
@@ -605,8 +750,15 @@ async function prefetchSources(retry=false){
 function changed(){dirty=true;validationDismissed=false;renderValidation();$('saveState').textContent='有未保存修改 · 正片按时间线自动准备';controls();scheduleSourcePrefetch();paintOriginalsAvailability()}
 $('metadata').addEventListener('input',e=>{if(e.target.dataset.meta){current.draft[e.target.dataset.meta]=e.target.type==='date'?e.target.value.replace(/-/g,''):e.target.value;if(e.target.dataset.meta==='drama_id'){delete brandOverlay().title_asset;current.draft.rows.forEach((_,i)=>invalidateHook(i));current.source_prefetch=null;current.timing_explanation=[];refreshTiming();renderSourcePrefetch();refreshOriginalsPending();scheduleOriginalsLookup();scheduleSubtitleLangLookup()}changed()}});
 $('metadata').addEventListener('click',e=>{if(e.target.id==='subtitleLangRetry'){scheduleSubtitleLangLookup(true);return}if(e.target.id==='originalsLookupRetry'){scheduleOriginalsLookup(true);return}if(e.target.id!=='originalsOpen')return;openOriginals()});
-$('originalsBox').addEventListener('click',e=>{if(e.target.closest('#originalsStopInline')){stopOriginalDownloads();return}if(e.target.id==='originalsRetry'){e.target.disabled=true;loadOriginals(true);return}if(e.target.id==='originalsChooseDir'){ensureOriginalsDir(true).then(dir=>{const label=$('originalsDirLabel');if(label&&dir)label.textContent=`保存到「${dir.name}」下的剧号目录`}).catch(error=>{if(error?.name!=='AbortError')toast('没有选中保存目录',true)});return}const one=e.target.closest('[data-original-download]');if(one){startOriginalDownloads([one.dataset.originalDownload]);return}if(e.target.id==='originalsDownloadSelected'){startOriginalDownloads(originalsPicked());return}if(e.target.id==='originalsDownloadAll')startOriginalDownloads(originalsEpisodes())});
-$('originalsBox').addEventListener('change',e=>{if(e.target.id==='originalsSelectAll'){const on=e.target.checked;for(const el of document.querySelectorAll('#originalsBox [data-original-pick]'))el.checked=on}if(e.target.id==='originalsSelectAll'||e.target.dataset.originalPick!==undefined)refreshOriginalsSelection()});
+$('originalsBox').addEventListener('click',e=>{
+ if(e.target.id==='originalsZip'){
+  e.preventDefault();
+  const list=originalsPicked(),locales=selectedOriginalLanguages();
+  if(!list.length||!locales.length){toast('请先选择集数和字幕语种',true);return}
+  originalDownloadFrame(appUrl(originalSubtitlePath(current.id,enteredDramaId(),list,locales,'zip')));return;
+ }
+ if(e.target.dataset.languages){rememberOriginalLanguages(e.target.dataset.languages);return}if(e.target.closest('#originalsStopInline')){stopOriginalDownloads();return}if(e.target.id==='originalsRetry'){e.target.disabled=true;loadOriginals(true);return}if(e.target.id==='originalsChooseDir'){ensureOriginalsDir(true).then(dir=>{const label=$('originalsDirLabel');if(label&&dir)label.textContent=`保存到「${dir.name}」下的剧号目录`}).catch(error=>{if(error?.name!=='AbortError')toast('没有选中保存目录',true)});return}const one=e.target.closest('[data-original-download]');if(one){startOriginalDownloads([one.dataset.originalDownload]);return}if(e.target.id==='originalsDownloadSelected'){startOriginalDownloads(originalsPicked());return}if(e.target.id==='originalsDownloadAll')startOriginalDownloads(originalsEpisodes())});
+$('originalsBox').addEventListener('change',e=>{if(e.target.name==='originalVariant'){renderOriginalsList(originalsLookup.catalog,e.target.value==='clean');return}if(e.target.hasAttribute('data-original-language'))rememberOriginalLanguages();if(e.target.id==='originalsSelectAll'){const on=e.target.checked;for(const el of document.querySelectorAll('#originalsBox [data-original-pick]'))el.checked=on}if(e.target.id==='originalsSelectAll'||e.target.dataset.originalPick!==undefined)refreshOriginalsSelection()});
 $('closeOriginals').onclick=()=>$('originalsDialog').close();
 $('metadata').addEventListener('change',e=>{if(e.target.dataset.subtitleLang){const next=e.target.value;if(next==='en')delete current.draft.subtitle_language;else current.draft.subtitle_language=next;const lang=subtitleLanguage(current.draft);$('batchName').textContent=`${current.filename} / ${current.draft.rows.length} 条素材${lang!=='en'?' · '+subtitleLanguageLabel(lang)+'字幕':''}`;current.draft.rows.forEach((_,i)=>invalidateHook(i));current.source_prefetch=null;current.timing_explanation=[];refreshTiming();renderSourcePrefetch();paintSubtitleLanguages();changed();return}const key=e.target.dataset.brand;if(!key)return;const b=brandOverlay();if(key==='logo')b.logo=e.target.value;else b[key]=e.target.checked;if(key==='title_enabled'&&e.target.checked)b.title_mode='cover';if(key==='logo_enabled'){const logos=document.querySelector('.brand-logos');if(logos)logos.hidden=!e.target.checked}changed()});
 $('requests').addEventListener('click',e=>{const button=e.target.closest('[data-clip-text]');if(!button)return;const i=Number(button.dataset.row);if(button.dataset.clipText==='undo')undoClipText(i);else openClipText(i)});
