@@ -380,7 +380,7 @@ async function downloadOriginalZip(batch,drama,list,locales){
   signal.throwIfAborted();
   const link=document.createElement('a'),url=URL.createObjectURL(blob);
   link.href=url;link.download=drama+'_srt.zip';document.body.appendChild(link);
-  try{link.click()}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+  try{link.click()}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
   return true;
  }finally{
   originalsDownload.running=false;originalsDownload.abort=null;refreshOriginalsSelection();
