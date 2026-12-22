@@ -237,6 +237,8 @@ def test_subtitles_http_formats_auth_and_queue(app, tmp_path, monkeypatch):
     assert headers['Cache-Control'] == 'no-store' and headers['X-Content-Type-Options'] == 'nosniff'
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         assert archive.read('101682_srt/en-US/EP1.srt') == path.read_bytes()
+    status, _, body = request(app, url.replace('1-2', '2') + 'zip')
+    assert status == 404 and json.loads(body)['error'] == '所选集暂无对应语种字幕', (status, len(body))
     assert request(app, url + 'tar')[0] == 400
     gate = originals._SRT_SLOTS
     for _ in range(4):
@@ -263,3 +265,22 @@ def test_subtitles_http_formats_auth_and_queue(app, tmp_path, monkeypatch):
     monkeypatch.setattr(gate, 'acquire', Mock(return_value=False))
     status, _, body = request(app, url + 'json')
     assert status == 503 and '稍后重试' in json.loads(body)['error']
+
+
+def test_local_index_survives_eviction_and_rejects_unicode_id(app, tmp_path, monkeypatch):
+    from pathlib import Path
+    from urllib.parse import quote
+
+    put_video(tmp_path, b'keep')
+    evicted = put_video(tmp_path, b'gone', 'EP2')
+    stat = Path.stat
+
+    def race(path, *args, **kwargs):
+        if path == evicted:
+            raise OSError('evicted')
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', race)
+    result = originals.load_originals('101682')
+    assert [ep['episode'] for ep in result['episodes']] == ['EP1']
+    assert request(app, '?drama_id=' + quote('１０１６８２'))[0] == 400

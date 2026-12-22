@@ -8,10 +8,12 @@ import io
 import logging
 import os
 import re
+import stat
 import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -219,9 +221,15 @@ def _safe_directory(base, directory):
 def _local_index(base, directory, number_of=_episode_number):
     if not _safe_directory(base, directory):
         return {}
-    items = ((str(path), path.stat().st_size) for path in directory.iterdir()
-             if not path.is_symlink() and path.is_file())
-    return _choose(((key, size) for key, size in items if size > 0), str(directory) + '/', number_of)
+    items = []
+    for path in directory.iterdir():
+        try:
+            info = path.lstat()
+        except OSError:  # The cache may evict an episode during enumeration.
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            items.append((str(path), info.st_size))
+    return _choose(items, str(directory) + '/', number_of)
 
 
 def _local_videos(drama_id, variant):
@@ -261,6 +269,10 @@ def local_original(drama_id, episode, variant='subtitled'):
     return Path(item[0])
 
 
+def _store_scope(store):
+    return closing(connect()) if store is None else nullcontext(store)
+
+
 def load_originals(drama_id, *, store=None, listed=None):
     if local_only():
         check_drama(drama_id)
@@ -268,18 +280,18 @@ def load_originals(drama_id, *, store=None, listed=None):
                         _local_subtitles(drama_id))
     require_material_fetch()
     check_drama(drama_id)
-    store = store or connect()
     if listed is None:
         listed = fetch_listed(drama_id)
     content_prefix = f'{CONTENT_ROOT}/{drama_id}/video/'
     source_prefix = f'{SOURCE_ROOT}/{drama_id}/'
-    content_items = store.keys('content', content_prefix)
-    source_gap = False
-    try:
-        source_items = store.keys('source', source_prefix)
-    except OriginalsUnavailable:
-        source_items = []
-        source_gap = True
+    with _store_scope(store) as store:
+        content_items = store.keys('content', content_prefix)
+        source_gap = False
+        try:
+            source_items = store.keys('source', source_prefix)
+        except OriginalsUnavailable:
+            source_items = []
+            source_gap = True
     return assemble(drama_id, content_items, source_items, listed, source_gap=source_gap)
 
 
@@ -299,7 +311,10 @@ def _locate(store, drama_id, number, variant='subtitled'):
             return role, key
     for role, prefix in prefixes:
         try:
-            found = _choose(store.keys(role, prefix), prefix)
+            items = store.keys(role, prefix)
+            if variant == 'clean':
+                items = [(key, size) for key, size in items if size > 0]
+            found = _choose(items, prefix)
         except OriginalsUnavailable:
             continue
         if number in found and store.head(role, found[number][0]):
@@ -312,13 +327,13 @@ def sign_original(drama_id, episode, *, store=None, variant='subtitled'):
     require_material_fetch()
     check_drama(drama_id)
     check_episode(episode)
-    store = store or connect()
-    found = _locate(store, drama_id, int(episode[2:]), variant)
-    if found is None:
-        raise OriginalsUnavailable(404, '源片不存在')
-    role, key = found
-    name = f'{drama_id}_clean_{episode}' if variant == 'clean' else episode
-    return {'url': store.sign(role, key, name), 'expires_in': LINK_SECONDS}
+    with _store_scope(store) as store:
+        found = _locate(store, drama_id, int(episode[2:]), variant)
+        if found is None:
+            raise OriginalsUnavailable(404, '源片不存在')
+        role, key = found
+        name = f'{drama_id}_clean_{episode}' if variant == 'clean' else episode
+        return {'url': store.sign(role, key, name), 'expires_in': LINK_SECONDS}
 
 
 def _check_srt_size(size, total):
@@ -363,20 +378,22 @@ def fetch_subtitles_bundle(drama_id, locales, episodes, fmt='json', *, store=Non
     if not _SRT_SLOTS.acquire(timeout=30):
         raise OriginalsUnavailable(503, '字幕下载繁忙，请稍后重试')
     try:
-        return _subtitle_bundle(drama_id, locales, numbers, fmt, store)
+        if local_only():
+            return _subtitle_bundle(drama_id, locales, numbers, fmt, None)
+        require_material_fetch()
+        with _store_scope(store) as store:
+            return _subtitle_bundle(drama_id, locales, numbers, fmt, store)
     finally:
         _SRT_SLOTS.release()
 
 
 def _subtitle_bundle(drama_id, locales, numbers, fmt, store):
-    if local_only():
-        store = None
+    if store is None:
         subs = _local_subtitles(drama_id)
     else:
-        require_material_fetch()
-        store = store or connect()
         prefix = f'{SOURCE_ROOT}/{drama_id}/'
-        _, _, subs = _source_files(store.keys('source', prefix), prefix)
+        sub_prefix = f'{prefix}subtitle/{locales[0]}/' if len(locales) == 1 else f'{prefix}subtitle/'
+        _, _, subs = _source_files(store.keys('source', sub_prefix), prefix)
     tasks, missing = [], []
     listed_bytes = 0
     for loc in locales:
@@ -410,6 +427,8 @@ def _subtitle_bundle(drama_id, locales, numbers, fmt, store):
                     _check_srt_size(len(raw), total)
                     files.append((loc, episode, raw))
     if fmt == 'zip':
+        if not files:
+            raise OriginalsUnavailable(404, '所选集暂无对应语种字幕')
         output = io.BytesIO()
         with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_STORED) as archive:
             for loc, episode, raw in files:
@@ -530,16 +549,22 @@ class OssPair:
             values['ALIYUN_OSS_ACCESS_KEY_ID'], values['ALIYUN_OSS_ACCESS_KEY_SECRET'])
         endpoint = values['ALIYUN_OSS_ENDPOINT']
         self.buckets = {
-            'content': oss2.Bucket(auth, endpoint, values['ALIYUN_OSS_BUCKET'], connect_timeout=30),
-            'source': oss2.Bucket(auth, endpoint, values['ALIYUN_OSS_SOURCE_BUCKET'], connect_timeout=30),
+            'content': oss2.Bucket(auth, endpoint, values['ALIYUN_OSS_BUCKET'], session=oss2.Session(pool_size=12), connect_timeout=30),
+            'source': oss2.Bucket(auth, endpoint, values['ALIYUN_OSS_SOURCE_BUCKET'], session=oss2.Session(pool_size=12), connect_timeout=30),
         }
         for bucket in self.buckets.values():
             bucket.session.session.trust_env = False
 
+    def close(self):
+        for bucket in self.buckets.values():
+            bucket.session.session.close()
+
     def head(self, role, key):
         import oss2
         try:
-            self.buckets[role].head_object(key)
+            meta = self.buckets[role].head_object(key)
+            if role == 'source' and '/video/' in key:
+                return (meta.content_length or 0) > 0
             return True
         except oss2.exceptions.OssError as exc:
             if getattr(exc, 'status', None) == 404:
@@ -550,7 +575,7 @@ class OssPair:
         import oss2
         try:
             found = []
-            for item in oss2.ObjectIterator(self.buckets[role], prefix=prefix):
+            for item in oss2.ObjectIterator(self.buckets[role], prefix=prefix, max_keys=1000):
                 if not item.key.endswith('/'):
                     found.append((item.key, int(item.size)))
             return found

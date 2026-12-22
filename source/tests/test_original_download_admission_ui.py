@@ -17,8 +17,8 @@ def test_directory_selection_reserves_download_and_cancel_allows_retry(page):
     page.locator('#originalsOpen').click()
     page.locator('[data-original-download="EP1"]').click()
     page.wait_for_function('pickers.length===1')
-    page.locator('[data-original-download="EP2"]').click()
-    page.wait_for_function('pickers.length>1||!document.querySelector("#toast").hidden')
+    assert page.locator('[data-original-download="EP2"]').is_disabled()
+    page.locator('[data-original-download="EP2"]').evaluate('button=>button.click()')
     assert page.evaluate('pickers.length') == 1
     page.evaluate("pickers[0].reject(new DOMException('cancelled','AbortError'))")
     page.locator('[data-original-download="EP2"]').click()

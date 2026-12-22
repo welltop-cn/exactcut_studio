@@ -47,6 +47,9 @@ def test_incomplete_catalog_does_not_claim_episode_absence(page):
     page.wait_for_function("originalsLookup.status==='ready'")
     assert '不在物料库' not in page.locator('#originalsStatus').inner_text()
     assert '源桶暂时读不到' in page.locator('#originalsStatus').inner_text()
+    page.locator('#originalsOpen').click()
+    assert '源桶暂时读不到' in page.locator('#originalsBox').inner_text()
+    assert '该剧暂无无字幕视频' not in page.locator('#originalsBox').inner_text()
 
 
 def test_missing_episode_warning_updates_with_draft(page):
@@ -118,7 +121,9 @@ def test_clean_availability_and_video_only_hint(page):
     assert page.get_by_label('无字幕视频+SRT').is_disabled()
     assert '该剧暂无无字幕视频与多语言 SRT' in page.locator('#originalsBox').inner_text()
     page.locator('#closeOriginals').click()
+    page.evaluate("current.draft.rows[0].clips=[{...blankClip(),episode:'1'}]")
     open_clean_catalog(page, (), embedded=False)
+    assert not page.locator('#originalsLookup.missing').count()
     assert '该剧暂无多语言 SRT，仅下载无字幕视频' in page.locator('#originalsBox').inner_text()
 
 
@@ -148,7 +153,8 @@ def test_directory_srt_before_clean_video_and_single_episode_overwrite(page):
         if url.path.endswith('/subtitles'):
             languages = query['locales'][0]
             calls.append((languages, query['episodes'][0], query['format'][0]))
-            route.fulfill(json={'files': [{'episode': 'EP1', 'locale': lang, 'name': 'EP1.srt', 'bytes': 3,
+            missing = [{'locale': languages, 'episode': 'EP2'}] if ',' not in languages else []
+            route.fulfill(json={'missing': missing, 'files': [{'episode': 'EP1', 'locale': lang, 'name': 'EP1.srt', 'bytes': 3,
                                           'b64': '/w0K' if ',' in languages else 'YWJj'}
                                          for lang in languages.split(',')]})
         else:
@@ -159,6 +165,7 @@ def test_directory_srt_before_clean_video_and_single_episode_overwrite(page):
     page.locator('#originalsDownloadAll').click()
     page.wait_for_function('!originalsDownload.running&&!originalsDownload.choosingDirectory')
     assert calls == [('en-US', '1,2', 'json'), ('ar', '1,2', 'json'), ('EP1', ['clean']), ('EP2', ['clean'])]
+    assert '缺失 2 个' in page.locator('[data-originals-progress]').inner_text()
     assert page.evaluate("fileAt('101494/subtitle/en-US/EP1.srt')") == [97, 98, 99]
     assert page.evaluate("fileAt('101494/video/EP2.mp4')") == list(b'vid')
     page.locator('[data-original-download="EP1"]').click()
@@ -208,17 +215,22 @@ def test_browser_fallback_subtitles_link_and_zip_before_video(page):
     page.get_by_label('英语').uncheck()
     link = page.get_by_role('link', name='仅下载字幕 (.zip)')
     assert link.is_visible()
-    with page.expect_request('**/originals/subtitles?*', timeout=2500) as first:
-        link.click()
-    query = parse_qs(urlsplit(first.value.url).query)
-    assert query == {'format': ['zip'], 'episodes': ['1'], 'locales': ['ar'], 'drama_id': ['101494']}
-    assert page.locator('iframe[src*="variant=clean"]').count() == 0
-    page.locator('#originalsDownloadAll').click()
+    pending = []
+    page.route('**/originals/subtitles?*', lambda route: pending.append(route))
+    for action in (link, page.locator('#originalsDownloadAll')):
+        with page.expect_request('**/originals/subtitles?*', timeout=2500) as first:
+            action.click()
+        query = parse_qs(urlsplit(first.value.url).query)
+        assert query == {'format': ['zip'], 'episodes': ['1'], 'locales': ['ar'], 'drama_id': ['101494']}
+        assert first.value.resource_type == 'fetch'
+        assert page.locator('iframe[src*="variant=clean"]').count() == 0
+        with page.expect_download(timeout=2500) as saved:
+            pending.pop().fulfill(body=b'PK-fixture', content_type='application/zip')
+        assert saved.value.suggested_filename == '101494_srt.zip'
+        assert saved.value.path().read_bytes() == b'PK-fixture'
     page.wait_for_function("document.querySelectorAll('iframe[src*=\"variant=clean\"]').length===2", timeout=3000)
     urls = [urlsplit(url) for url in page.locator('iframe[src*="/originals/"]').evaluate_all('els=>els.map(e=>e.src)')]
-    assert [url.path.split('/')[-1] for url in urls[-3:]] == ['subtitles', 'EP1', 'EP2']
-    assert parse_qs(urls[-3].query)['episodes'] == ['1,2']
-    assert parse_qs(urls[-3].query)['format'] == ['zip']
+    assert [url.path.split('/')[-1] for url in urls] == ['EP1', 'EP2']
 
 
 def test_single_locale_fallback_clear_and_video_only_download(page):
@@ -237,3 +249,61 @@ def test_single_locale_fallback_clear_and_video_only_download(page):
         page.locator('[data-original-download="EP1"]').click()
     assert 'variant=clean' in video.value.url
     assert page.locator('iframe[src*="/subtitles?"]').count() == 0
+
+
+@pytest.mark.parametrize('status,message', [(404, '所选集暂无对应语种字幕'), (503, '字幕下载繁忙，请稍后重试')])
+def test_browser_zip_errors_visible_and_do_not_start_video(page, status, message):
+    open_clean_catalog(page)
+    page.locator('[data-original-pick="EP1"]').check()
+    page.route('**/originals/subtitles?*', lambda route: route.fulfill(status=status, json={'error': message}))
+    with page.expect_response('**/originals/subtitles?*', timeout=2500):
+        page.locator('#originalsZip' if status == 404 else '#originalsDownloadAll').click()
+    page.wait_for_function('!originalsDownload.running', timeout=3000)
+    assert message in page.locator('[data-originals-progress]').inner_text()
+    assert page.locator('#originalsZip').is_visible()
+    assert not page.locator('iframe[src*="variant=clean"]').count()
+
+
+def test_browser_zip_busy_stop_and_empty_selection(page):
+    open_clean_catalog(page)
+    page.locator('[data-original-pick="EP1"]').check()
+    pending = []
+    page.route('**/originals/subtitles?*', lambda route: pending.append(route))
+    with page.expect_request('**/originals/subtitles?*', timeout=2500) as first:
+        page.evaluate("()=>{const zip=document.querySelector('#originalsZip');zip.click();zip.click()}")
+    assert page.locator('#originalsDownloadAll').is_disabled()
+    assert '正在下载字幕' in page.locator('[data-originals-progress]').inner_text()
+    with page.expect_event('requestfailed', predicate=lambda req: req == first.value, timeout=2500):
+        page.locator('#originalsStopInline').click()
+    page.wait_for_function('!originalsDownload.running', timeout=2500)
+    assert len(pending) == 1
+    page.locator('[data-original-pick="EP1"]').uncheck()
+    page.locator('[data-original-pick="EP2"]').check()
+    page.locator('#originalsZip').click()
+    assert '所选集暂无对应语种字幕' in page.locator('[data-originals-progress]').inner_text()
+    with page.expect_request('**/originals/EP2?*', timeout=2500):
+        page.locator('#originalsDownloadSelected').click()
+    assert len(pending) == 1
+
+
+def test_manual_language_clear_survives_switch_and_reopen(page):
+    open_clean_catalog(page)
+    for checkbox in page.locator('[data-original-language]').all():
+        checkbox.uncheck()
+    page.get_by_label('内嵌字幕视频').check()
+    page.get_by_label('无字幕视频+SRT').check()
+    assert not page.locator('[data-original-language]:checked').count()
+    page.locator('#closeOriginals').click()
+    page.locator('#originalsOpen').click()
+    page.get_by_label('无字幕视频+SRT').check()
+    assert not page.locator('[data-original-language]:checked').count()
+
+
+def test_invalid_stored_language_list_defaults_to_all_and_can_be_updated(page):
+    page.evaluate("localStorage.setItem('exactcut.originals.languages',JSON.stringify({unchecked:{}}))")
+    open_clean_catalog(page)
+    assert page.locator('[data-original-language]:checked').count() == 2
+    page.get_by_label('英语').uncheck()
+    page.get_by_label('内嵌字幕视频').check()
+    page.get_by_label('无字幕视频+SRT').check()
+    assert not page.get_by_label('英语').is_checked()

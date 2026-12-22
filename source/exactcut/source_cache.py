@@ -35,7 +35,7 @@ _HELD: dict[tuple[str, str, str], object] = {}
 
 
 def check_drama(drama_id: str) -> None:
-    if not isinstance(drama_id, str) or not drama_id.isdigit() or not 101050 <= int(drama_id) <= 999999:
+    if not isinstance(drama_id, str) or not drama_id.isascii() or not drama_id.isdigit() or not 101050 <= int(drama_id) <= 999999:
         raise RuntimeError(f'无效剧号：{drama_id}')
 
 
