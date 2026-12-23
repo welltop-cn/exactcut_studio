@@ -145,7 +145,7 @@ def test_shared_subtitle_locales(material_hub):
         source_cache.check_variant(f'subtitles/{locale}')
 
 
-@pytest.mark.parametrize('failure,status', [('NoSuchKey', 404), ('NoSuchBucket', 404),
+@pytest.mark.parametrize('failure,status', [('NoSuchKey', 404), ('NotFound', 404), ('NoSuchBucket', 404),
                                             ('ServerError', 404), ('ServerError', 403), ('ServerError', 500)])
 def test_only_precise_oss_miss_signals_permanent_error(material_hub, monkeypatch, tmp_path, capsys, failure, status):
     hub = material_hub
@@ -162,7 +162,7 @@ def test_only_precise_oss_miss_signals_permanent_error(material_hub, monkeypatch
     monkeypatch.setattr(hub.MaterialHub, 'oss', store)
     args = SimpleNamespace(drama_id='101805', episode='EP1', dest=tmp_path / 'part', locale='en-US')
     for fetch in (hub.run_fetch_episode, hub.run_fetch_subtitle):
-        if failure == 'NoSuchKey':
+        if failure in {'NoSuchKey', 'NotFound'}:
             assert fetch(args) == 44
             assert json.loads(capsys.readouterr().out)['code'] == 'source_not_found'
         else:
@@ -170,3 +170,35 @@ def test_only_precise_oss_miss_signals_permanent_error(material_hub, monkeypatch
                 fetch(args)
     assert calls == ['assets/101805/video/EP1.mp4', 'tb/tbl5wK7ykMP9ZNKb/101805/EP1.mp4',
                      'tb/tbl5wK7ykMP9ZNKb/101805/subtitle/en-US/EP1.srt']
+
+
+@pytest.mark.parametrize('code', ['', 'NoSuchKey', 'Unexpected'])
+def test_head_episode_cli_only_reads_until_present(material_hub, monkeypatch, capsys, code):
+    hub = material_hub
+    store = hub.OssStore.__new__(hub.OssStore)
+    calls = []
+
+    def target(key):
+        calls.append(key)
+        raise hub.oss2.exceptions.NotFound(404, {}, b'', {'Code': code})
+
+    def source(key):
+        calls.append(key)
+        return SimpleNamespace(content_length=123, etag='abc')
+
+    store.target = SimpleNamespace(head_object=target)
+    store.source = SimpleNamespace(head_object=source)
+    monkeypatch.setattr(hub.MaterialHub, 'oss', store)
+    monkeypatch.setattr(hub.sys, 'argv', ['hub', 'head-episode', '101805', 'EP1'])
+    if code == 'Unexpected':
+        assert hub.main() == 1
+        assert calls == ['assets/101805/video/EP1.mp4']
+        return
+    assert hub.main() == 0
+    assert calls == ['assets/101805/video/EP1.mp4', 'tb/tbl5wK7ykMP9ZNKb/101805/EP1.mp4']
+    store.source = store.target
+    assert hub.main() == 44
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])['code'] == 'source_not_found'
+    store.target = SimpleNamespace(head_object=source)
+    calls.clear()
+    assert hub.main() == 0 and calls == ['assets/101805/video/EP1.mp4']

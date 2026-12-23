@@ -443,7 +443,9 @@ def test_catalog_refresh_stops_before_any_command(monkeypatch):
 def test_fetch_error_contract(tmp_path, monkeypatch, status, line, missing):
     _fetch_env(monkeypatch, tmp_path / 'sources', tmp_path)
     monkeypatch.setattr(cache, 'FETCH_IDLE_TIMEOUT', 1)
-    cmd = [sys.executable, '-c', f'print({line!r}); raise SystemExit({status})']
+    monkeypatch.setenv('DRAMA_MATERIAL_DEBUG', '1')
+    cmd = [sys.executable, '-c', f'import sys; print({line!r}, flush=True); '
+           f'print("[debug] elapsed=1s", file=sys.stderr); raise SystemExit({status})']
     for fetch, args in [(cache._run_fetch, ()), (cache._run_fetch_subtitle, ('en-US',))]:
         with pytest.raises(RuntimeError) as exc:
             fetch(cmd, '101805', *args, 'EP1', tmp_path / 'dest')
@@ -477,6 +479,15 @@ def test_english_fallback_repair_recheck_and_eviction(tmp_path, monkeypatch, par
                 raise TimeoutError()
         plant(dest)
 
+    def head(drama_id, episode):
+        calls.append('head')
+        if remote == 'missing':
+            raise cache.SourceNotFoundError(ep)
+        if remote == 'timeout':
+            raise TimeoutError()
+
+    monkeypatch.setattr(cache, '_head_episode', head)
+
     def subtitle(argv, drama_id, locale, episode, dest):
         calls.append(locale)
         if remote == 'no_srt':
@@ -494,19 +505,19 @@ def test_english_fallback_repair_recheck_and_eviction(tmp_path, monkeypatch, par
     calls.clear()
     assert ensure(drama, [ep], refresh_subtitles=True)[ep] == clean
     assert calls == ['en-US']
-    meta = clean.with_suffix('.json')
-    write_json_atomic(meta, {**json.loads(meta.read_text()), 'embedded_checked_at': time.time() - 86401})
+    meta = root / drama / 'EP1.embedded-check.json'
+    write_json_atomic(meta, {'embedded_checked_at': time.time() - 86401})
     remote = 'timeout'
     assert ensure(drama, [ep])[ep] == clean
     remote = 'missing'
     assert ensure(drama, [ep])[ep] == clean
     assert ensure(drama, [ep])[ep] == clean
-    assert calls == ['en-US', 'embedded', 'embedded']
+    assert calls == ['en-US', 'head', 'head']
     write_json_atomic(meta, {'complete': True})
     remote = 'uploaded'
     assert ensure(drama, [ep])[ep] == embedded
     assert ensure(drama, [ep], refresh_subtitles=True)[ep] == embedded
-    assert calls[-2:] == ['embedded', 'embedded'] and len(calls) == 4
+    assert calls == ['en-US', 'head', 'head', 'head', 'embedded']
     _batch(tmp_path, 'active', {'drama_id': drama, 'requests': [{'timeline': [{'type': 'episode', 'episode': ep}]}]})
     assert cache.evict_oldest()['removed'] == 0
     embedded.unlink()
@@ -531,3 +542,63 @@ def test_english_fallback_cannot_update_metadata_through_symlink(tmp_path, monke
     with pytest.raises(RuntimeError, match='符号链接'):
         cache.ensure_english_with_fallback('101805', ['EP1'])
     assert not (other / 'EP1.json').exists()
+
+
+@pytest.fixture
+def fallback_pair(tmp_path, monkeypatch):
+    root = tmp_path / 'sources'
+    _fetch_env(monkeypatch, root, tmp_path)
+    monkeypatch.setattr('exactcut.material_download.validate_downloaded_video', lambda p: None)
+    clean = root / '101805/clean/EP1.mp4'
+    srt = root / '101805/subtitles/en-US/EP1.srt'
+    for path, body in [(clean, b'video'), (srt, b'00:00:00,000 --> 00:00:01,000\nHi')]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        write_json_atomic(path.with_suffix('.json'), {'complete': True, 'bytes': len(body)})
+    script = tmp_path / 'hub.py'
+    script.write_text("""import os, sys
+assert sys.argv[1:] == ['head-episode', '101805', 'EP1']
+print('{"code":"source_not_found"}', flush=True)
+print('[debug] elapsed=1s', file=sys.stderr)
+raise SystemExit(int(os.environ.get('HEAD_EXIT', '44')))
+""")
+    monkeypatch.setenv('EXACTCUT_MATERIAL_FETCH_CMD', f'{sys.executable} {script} fetch-episode')
+    return clean
+
+
+def test_expired_pair_only_probes_while_clean_in_use(fallback_pair, monkeypatch):
+    monkeypatch.setattr(cache, '_reserve_for_fetch', lambda: pytest.fail('HEAD must not reserve or evict'))
+    with cache.shared_for(fallback_pair):
+        assert cache.ensure_english_with_fallback('101805', ['EP1'])['EP1'] == fallback_pair
+    marker = fallback_pair.parents[1] / 'EP1.embedded-check.json'
+    assert json.loads(marker.read_text())['embedded_checked_at'] > time.time() - 10
+    assert 'embedded_checked_at' not in json.loads(fallback_pair.with_suffix('.json').read_text())
+    assert not cache.embedded_recheck_due('101805', 'EP1')
+
+
+def test_recheck_cache_full_reuses_pair_but_busy_download_defers(fallback_pair, monkeypatch):
+    from exactcut.stage_results import ResourceDeferred
+    monkeypatch.setenv('HEAD_EXIT', '0')
+    attempts = []
+
+    def full():
+        attempts.append('reserve')
+        raise ValueError('正片缓存容量不足')
+
+    monkeypatch.setattr(cache, '_reserve_for_fetch', full)
+    assert cache.ensure_english_with_fallback('101805', ['EP1'])['EP1'] == fallback_pair
+    assert attempts == ['reserve'] and cache.embedded_recheck_due('101805', 'EP1')
+    with cache.episode_lock('101805', 'EP1'):
+        with pytest.raises(ResourceDeferred):
+            cache.ensure_english_with_fallback('101805', ['EP1'])
+
+
+def test_recheck_error_or_failed_marker_does_not_block_local_pair(fallback_pair, monkeypatch):
+    monkeypatch.setattr(cache, '_reserve_for_fetch', lambda: pytest.fail('unconfirmed upload'))
+    monkeypatch.setenv('HEAD_EXIT', '1')
+    assert cache.ensure_english_with_fallback('101805', ['EP1'])['EP1'] == fallback_pair
+    assert cache.embedded_recheck_due('101805', 'EP1')
+    monkeypatch.setenv('HEAD_EXIT', '44')
+    monkeypatch.setattr(cache, 'write_json_atomic', lambda *a: (_ for _ in ()).throw(OSError('disk full')))
+    assert cache.ensure_english_with_fallback('101805', ['EP1'])['EP1'] == fallback_pair
+    assert cache.embedded_recheck_due('101805', 'EP1')

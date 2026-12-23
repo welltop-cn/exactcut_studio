@@ -113,14 +113,15 @@ def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, h
             with Image.open(output) as image:image.resize((360,640)).convert('RGB').save(output,format='JPEG')
         if not output.exists():raise ValueError('Hook 抽样未读到画面，请检查原片')
         if lang == 'en' and item['type'] == 'episode' and episode in (subtitle_snapshots or {}):
-            from .dialogue_subtitles import clip_cues, parse_srt_bytes, render_dialogue_overlay_png
+            from .dialogue_subtitles import _dialogue_text, clip_cues, parse_srt_bytes, render_dialogue_overlay_png
             if episode not in parsed:
                 parsed[episode] = parse_srt_bytes(subtitle_snapshots[episode], episode=episode)
             cues = clip_cues(parsed[episode], item['start_ms'], item['end_ms'])
             offset = source_ms - item['start_ms']
             cue = next((c for c in cues if c.start_ms <= offset < c.end_ms), None)
-            if cue:
-                png = render_dialogue_overlay_png(cue.text, lang, width, height, work/'sample-dialogue.png', episode=episode)
+            text = _dialogue_text(cue.text, lang, episode) if cue else ''
+            if text.strip():
+                png = render_dialogue_overlay_png(text, lang, width, height, work/'sample-dialogue.png', episode=episode)
                 with Image.open(output) as frame, Image.open(png) as overlay:
                     composed = frame.convert('RGBA')
                     composed.alpha_composite(overlay.resize(composed.size))

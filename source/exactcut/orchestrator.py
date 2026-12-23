@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,11 +14,11 @@ from . import diagnostics as diag
 from .compiler import compile_workbook
 from .dialogue_subtitles import dialogue_style_identity, normalize_language, uses_clean_source
 from .errors import ExactCutError
-from .media import resolve_episode_source, validate_manifest_sources, resolve_full_episodes
+from .media import validate_manifest_sources, resolve_full_episodes
 from .models import BatchManifest
 from .publish import publish_to_queue, wait_until_ready
 from .qc import inspect_output
-from .renderer import render_request
+from .renderer import render_request, resolve_render_sources
 from .preview import make_preview, available_preview, media_path
 from .preview_oss import upload_generated_preview, upload_generated_original
 from .util import file_sha256, json_sha256, now_iso, read_json, write_json_atomic
@@ -46,20 +47,21 @@ def _cached_sha256(path: Path, source_cache: dict | None) -> str:
     return digest
 
 
-def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any], source_cache: dict | None = None) -> str:
+def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any], source_cache: dict | None = None,
+                         *, render_sources=None) -> str:
     language = normalize_language(getattr(request, 'subtitle_language', 'en'))
-    clean = uses_clean_source(language)
+    if render_sources is None:
+        timeline = [item.model_dump(mode='json') for item in request.timeline]
+        render_sources = resolve_render_sources(project_dir, timeline, language)
+    resolved_map, snapshots = render_sources
     sources = []
-    resolved_map = {}
     for item in request.timeline:
         if item.type == "episode":
-            if item.episode not in resolved_map:
-                resolved_map[item.episode] = resolve_episode_source(project_dir, str(item.episode), language=language)
             resolved = resolved_map[item.episode]
-            for source in (resolved.video, resolved.subtitle):
-                if source is not None:
-                    sources.append({"path": str(source), "sha256": _cached_sha256(source, source_cache)})
-            clean = clean or resolved.subtitle is not None
+            sources.append({"path": str(resolved.video), "sha256": _cached_sha256(resolved.video, source_cache)})
+            if resolved.subtitle is not None:
+                digest = hashlib.sha256(snapshots[item.episode]).hexdigest()
+                sources.append({"path": str(resolved.subtitle), "sha256": digest})
     ending = getattr(request, 'ending', None)
     if ending is not None and ending.mode == 'image':
         from .ending import image_file
@@ -76,7 +78,7 @@ def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any]
     if brand and (brand.get('title_enabled') or brand.get('logo_enabled')):
         identity['brand_overlay'] = brand
         identity['brand_layer_version'] = 2
-    if clean:
+    if uses_clean_source(language) or snapshots:
         identity['dialogue_layer'] = dialogue_style_identity(language)
     return json_sha256(identity)
 
@@ -149,7 +151,9 @@ def execute_batch(
     for request in manifest.requests:
         if request.request_id not in selected:
             continue
-        fingerprint = _request_fingerprint(project_dir, request, config, source_cache)
+        timeline = [item.model_dump(mode='json') for item in request.timeline]
+        render_sources = resolve_render_sources(project_dir, timeline, request.subtitle_language)
+        fingerprint = _request_fingerprint(project_dir, request, config, source_cache, render_sources=render_sources)
         output = videos_dir / request.output_filename
         previous = results["requests"].get(request.request_id) or {}
         if previous.get('edited_media'):
@@ -225,9 +229,9 @@ def execute_batch(
                 progress(name, request.request_id)
         try:
             request_started = time.monotonic()
-            timeline = [item.model_dump(mode="json") for item in request.timeline]
             stage('rendering')
-            render_plan = render_request(project_dir, request, timeline, staged, config, source_cache=source_cache, progress=stage)
+            render_plan = render_request(project_dir, request, timeline, staged, config, source_cache=source_cache,
+                                         progress=stage, render_sources=render_sources)
             record['hook_emphasis'] = (render_plan.get('hook_visual') or {}).get('emphasis')
             record['planned_duration_ms'] = render_plan['expected_duration_ms']
             record['unit_checks'] = render_plan.get('unit_checks', [])

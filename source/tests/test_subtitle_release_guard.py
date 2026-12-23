@@ -100,3 +100,9 @@ def test_runtime_only_upgrades_subtitle_label(ops, monkeypatch):
         monkeypatch.setattr(ops, 'output', lambda *a: json.dumps(result))
         assert docker.subtitle_protocol_version('image') == expected
         assert docker.subtitle_protocol('image') == (expected >= 1)
+
+
+@pytest.mark.parametrize('language', ['zh', 'en-US'])
+def test_unrelated_job_language_does_not_block_legacy_image(ops, tmp_path, language):
+    ops.write(tmp_path / 'data/.web-state/jobs/test.json', {'language': language})
+    ops.require_subtitle_compatibility(tmp_path, {'image': 'legacy'}, Engine())

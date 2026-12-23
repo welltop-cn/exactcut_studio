@@ -384,11 +384,11 @@ def test_prefetch_rechecks_expired_english_pair_only_once(console, monkeypatch):
         write_json_atomic(path.with_suffix('.json'), {'complete': True, 'bytes': len(body), 'etag': 'etag'})
     calls = []
 
-    def missing(*args):
-        calls.append(args[2])
+    def missing(drama, episode):
+        calls.append(episode)
         raise cache.SourceNotFoundError('EP1')
 
-    monkeypatch.setattr(cache, '_run_fetch', missing)
+    monkeypatch.setattr(cache, '_head_episode', missing)
     _, result = prefetch(console, draft_with('EP1'))
     assert result['episodes'][0]['status'] == 'queued'
     job, = jobs()

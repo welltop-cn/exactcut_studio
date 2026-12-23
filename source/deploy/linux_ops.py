@@ -347,8 +347,13 @@ def _required_subtitle_protocol(value):
     level = 0
     for field in ('subtitle_language', 'language'):
         lang = value.get(field)
-        if isinstance(lang, str) and lang.strip().lower() not in ('', 'en'):
-            level = max(level, 1 if lang.strip().lower() in ('ja', 'ko') else 2)
+        if not isinstance(lang, str):
+            continue
+        lang = lang.strip().lower()
+        if lang in ('ja', 'ko'):
+            level = max(level, 1)
+        elif lang in ('de', 'es', 'fr', 'it', 'pt') or (field == 'subtitle_language' and lang not in ('', 'en')):
+            return 2
     filename = value.get('output_filename')
     suffix = re.search(r'_([a-z]{2})\.mp4$', filename, re.I) if isinstance(filename, str) else None
     if suffix:

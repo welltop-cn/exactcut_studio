@@ -231,6 +231,15 @@ def _fetch_argv() -> list[str] | None:
     return None
 
 
+def _head_episode_argv() -> list[str] | None:
+    argv = _fetch_argv()
+    if argv and argv[-1] == 'fetch-episode':
+        return [*argv[:-1], 'head-episode']
+    if argv and argv[-1] == 'exactcut.dev_fetch':
+        return [*argv, 'head-episode']
+    return None
+
+
 def _fetch_clean_argv() -> list[str] | None:
     if os.environ.get('EXACTCUT_ALLOW_MATERIAL_FETCH') != '1':
         return None
@@ -296,7 +305,8 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
     previous = signal.getsignal(signal.SIGTERM)
     started = time.monotonic()
     tail = deque(maxlen=8)
-    reader = None
+    errors = deque(maxlen=8)
+    readers = []
     diag.event('source.fetch_started', drama_id=drama_id, variant=variant, episode=episode)
 
     def on_term(signum, frame):
@@ -305,22 +315,26 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
     signal.signal(signal.SIGTERM, on_term)
     try:
         require_material_fetch()
-        process = subprocess.Popen(argv + [drama_id, episode, str(part)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        def drain():
-            while True:
-                chunk = process.stdout.readline(2048)
-                if not chunk: break
-                tail.append(chunk.decode('utf-8', errors='replace'))
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
+        process = subprocess.Popen(argv + [drama_id, episode, str(part)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def drain(stream, lines):
+            with stream:
+                for chunk in iter(lambda: stream.readline(2048), b''):
+                    lines.append(chunk.decode('utf-8', errors='replace'))
+
+        for stream, lines in ((process.stdout, tail), (process.stderr, errors)):
+            reader = threading.Thread(target=drain, args=(stream, lines), daemon=True)
+            reader.start()
+            readers.append(reader)
         code = _wait_fetch(process, part, episode, on_progress)
-        reader.join(timeout=1)
+        for reader in readers:
+            reader.join(timeout=1)
         if code != 0:
             if _source_not_found(code, ''.join(tail)):
                 error = EmbeddedSourceMissingError if variant == 'embedded' else SourceNotFoundError
                 raise error(f'{episode} 原片不存在')
             diag.event('source.fetch_failed', level='error', drama_id=drama_id, variant=variant, episode=episode,
-                       exit_code=code, provider_error=''.join(tail)[-1800:])
+                       exit_code=code, provider_error=''.join(errors or tail)[-1800:])
             raise RuntimeError(f'物料命令失败：{episode}')
         from .material_download import validate_downloaded_video
         validate_downloaded_video(part)
@@ -348,10 +362,9 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
                 process.wait(timeout=2)
         if not success:
             part.unlink(missing_ok=True)
-        if reader:
-            reader.join(timeout=1)
-        if process is not None and process.stdout is not None and (reader is None or not reader.is_alive()):
-            process.stdout.close()
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(timeout=1)
 
 
 def _parse_etag_from_output(output: str) -> str:
@@ -402,7 +415,7 @@ def _run_fetch_subtitle(argv: list[str], drama_id: str, locale: str, episode: st
         result = subprocess.run(
             argv + [drama_id, locale, episode, str(part)],
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=120,
         )
@@ -410,7 +423,7 @@ def _run_fetch_subtitle(argv: list[str], drama_id: str, locale: str, episode: st
             if _source_not_found(result.returncode, result.stdout or ''):
                 raise SourceNotFoundError(f'缺少字幕文件：{episode}（{locale}）')
             diag.event('source.subtitle_fetch_failed', level='error', drama_id=drama_id, locale=locale,
-                       episode=episode, exit_code=result.returncode, provider_error=(result.stdout or '')[-1800:])
+                       episode=episode, exit_code=result.returncode, provider_error=(result.stderr or result.stdout or '')[-1800:])
             raise RuntimeError(f'缺少字幕文件：{episode}（{locale}）')
         read_srt_file(part, episode=episode)
         digest = file_sha256(part)
@@ -562,18 +575,38 @@ def ensure(drama_id: str, episodes, on_progress=None) -> dict[str, Path]:
     return found
 
 
-def _record_embedded_miss(drama: str, episode: str, clean: Path) -> None:
-    with episode_lock(drama, episode, blocking=False, variant='clean'):
-        path = clean.with_suffix('.json')
-        meta = _read_json(path)
-        write_json_atomic(path, {**(meta if isinstance(meta, dict) else {}), 'embedded_checked_at': time.time()})
+def _head_episode(drama: str, episode: str) -> None:
+    from .runtime import require_material_fetch
+    require_material_fetch()
+    argv = _head_episode_argv()
+    if not argv:
+        raise RuntimeError('未配置正片探测命令')
+    result = subprocess.run([*argv, drama, episode], capture_output=True, text=True, timeout=30)
+    if _source_not_found(result.returncode, result.stdout):
+        raise EmbeddedSourceMissingError(f'{episode} 原片不存在')
+    if result.returncode != 0:
+        raise RuntimeError(f'正片探测失败：{episode}（退出码 {result.returncode}）')
+
+
+def _embedded_check_path(drama: str, episode: str) -> Path:
+    return source_root() / drama / f'{episode}.embedded-check.json'
+
+
+def _record_embedded_miss(drama: str, episode: str) -> None:
+    # A negative cache hint must never contend with readers of the clean video.
+    try:
+        path = _embedded_check_path(drama, episode)
+        if _no_symlink_under(source_root(), path):
+            write_json_atomic(path, {'embedded_checked_at': time.time()})
+    except (OSError, RuntimeError, ValueError) as exc:
+        diag.event('source.embedded_check_write_failed', level='warning', drama_id=drama, episode=episode, error=exc)
 
 
 def embedded_recheck_due(drama: str, episode: str) -> bool:
-    if not _fetch_argv() or environment() not in {'development', 'production'}:
+    if not _head_episode_argv() or environment() not in {'development', 'production'}:
         return False
-    clean = _resource_path(drama, 'clean', episode)
-    meta = _read_json(clean.with_suffix('.json'))
+    path = _embedded_check_path(drama, episode)
+    meta = _read_json(path) if _no_symlink_under(source_root(), path) else None
     checked = meta.get('embedded_checked_at') if isinstance(meta, dict) else None
     return not isinstance(checked, (int, float)) or time.time() - checked >= 24 * 3600
 
@@ -593,10 +626,14 @@ def _ensure_english_episode(drama: str, ep: str, on_progress, refresh: bool) -> 
     if cached:
         if embedded_recheck_due(drama, ep):
             try:
+                _head_episode(drama, ep)
                 return _ensure_one(drama, ep, on_progress, variant='embedded')
             except SourceNotFoundError:
-                _record_embedded_miss(drama, ep, clean)
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                _record_embedded_miss(drama, ep)
+            except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                from .stage_results import ResourceDeferred
+                if isinstance(exc, ResourceDeferred):
+                    raise
                 diag.event('source.embedded_recheck_failed', level='warning', drama_id=drama, episode=ep, error=exc)
         if not refresh:
             return clean, True
@@ -615,7 +652,7 @@ def _ensure_english_episode(drama: str, ep: str, on_progress, refresh: bool) -> 
         return clean, True
     if not clean_hit:
         clean, clean_hit = _ensure_one(drama, ep, on_progress, variant='clean')
-    _record_embedded_miss(drama, ep, clean)
+    _record_embedded_miss(drama, ep)
     diag.event('source.english_fallback', drama_id=drama, episode=ep)
     return clean, clean_hit
 

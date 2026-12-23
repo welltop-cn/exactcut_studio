@@ -458,7 +458,7 @@ def source_fingerprints(
 
 @diag.traced('render')
 def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str, Any]], output: Path,
-                   config: dict[str, Any], *, source_cache=None, progress=None) -> dict[str, Any]:
+                   config: dict[str, Any], *, source_cache=None, progress=None, render_sources=None) -> dict[str, Any]:
     def step(name, **details):
         diag.event('render.step', request_id=getattr(request, 'request_id', None), drama_id=project_dir.name, stage=name, **details)
         if progress:
@@ -483,7 +483,9 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     emphasis = None
     options = getattr(request, 'hook_options', None)
     step('source_check')
-    resolved_map, subtitle_snapshots = resolve_render_sources(project_dir, safe_timeline, language)
+    if render_sources is None:
+        render_sources = resolve_render_sources(project_dir, safe_timeline, language)
+    resolved_map, subtitle_snapshots = render_sources
     sources = source_fingerprints(
         project_dir, safe_timeline, source_cache, language=language,
         resolved_map=resolved_map, subtitle_snapshots=subtitle_snapshots,

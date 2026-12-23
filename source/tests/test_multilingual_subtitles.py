@@ -1094,3 +1094,62 @@ def test_legacy_embedded_request_fingerprint(monkeypatch):
     # Captured at 0005677 with the same path, hash and serialized request.
     expected = '280ce813cabf08aadd1593a4dcef24fba4ece5894b1d7b47a1d3b66c03da7796'
     assert orchestrator._request_fingerprint(Path('101805'), _sample_request(), {}) == expected
+
+
+def test_normalize_before_dialogue_quantization_and_skip_empty_overlay(tmp_path):
+    cue = dialogue_subtitles.Cue
+    build = dialogue_subtitles.build_unit_dialogue_concat
+    empty = cue(300, 600, '🔥\u200d🚀\ufe0e')
+    assert build([empty], 900, 'en', 360, 640, tmp_path / 'only') is None
+    assert not (tmp_path / 'only').exists()
+    cues = [cue(0, 300, '1️⃣\ufe00'), empty, cue(600, 900, '1\ufe0e')]
+    dialogue_subtitles.validate_cues_glyphs(cues, 'en')
+    path = build(cues, 900, 'en', 360, 640, tmp_path / 'mixed')
+    assert path.read_text().count('cue_0000.png') == 3
+    assert path.read_text().count('blank.png') == 1
+    assert not (path.parent / 'cue_0001.png').exists()
+
+
+def test_emoji_only_hook_sample_keeps_frame_without_overlay(tmp_path, monkeypatch):
+    timeline = [{'type': 'episode', 'episode': 'EP1', 'start_ms': 0, 'end_ms': 1000}]
+    sample = tmp_path / 'sample.jpg'
+    Image.new('RGB', (360, 640), 'black').save(sample)
+    monkeypatch.setattr(hook_presentation, 'run_checked', lambda cmd, **kw: Path(cmd[-1]).write_bytes(sample.read_bytes()))
+    frames, _ = hook_presentation.sample_timeline_frames(
+        tmp_path, timeline, tmp_path, 1000,
+        resolved_map={'EP1': media.ResolvedEpisodeSource(tmp_path / 'EP1.mp4', tmp_path / 'EP1.srt', 'clean')},
+        subtitle_snapshots={'EP1': '00:00:00,000 --> 00:00:01,000\n🔥🚀'.encode()})
+    assert frames and not (tmp_path / 'sample-dialogue.png').exists()
+
+
+@pytest.mark.integration
+def test_batch_fingerprint_and_output_share_snapshot_during_late_upload(tmp_path, monkeypatch):
+    monkeypatch.setenv('EXACTCUT_DATA_ROOT', str(tmp_path))
+    monkeypatch.setenv('EXACTCUT_SOURCE_ROOT', str(tmp_path / 'sources'))
+    root = tmp_path / 'sources/101805'
+    project = tmp_path / 'projects/101805'
+    write_json_atomic(project / 'project.json', {'project_id': '101805'})
+    clean = _make_clean_mp4(root / 'clean/EP1.mp4', duration=2.1)
+    srt = root / 'subtitles/en-US/EP1.srt'
+    srt.parent.mkdir(parents=True)
+    srt.write_text('00:00:00,000 --> 00:00:02,000\nOriginal dialogue')
+    request = _sample_request()
+    manifest = BatchManifest(source_workbook='test.xlsx', drama_id='101805', drama_title='Test',
+                             business_date='20261127', author='Alice', requests=[request])
+    config = load_config()
+    before = orchestrator._request_fingerprint(project, request, config)
+
+    def race(stage, request_id):
+        if stage == 'rendering':
+            (root / 'EP1.mp4').write_bytes(clean.read_bytes())
+            srt.write_text('')
+
+    monkeypatch.setattr(orchestrator, 'upload_generated_preview', lambda *a: None)
+    monkeypatch.setattr(orchestrator, 'upload_generated_original', lambda *a: None)
+    monkeypatch.setattr(orchestrator, 'make_preview', lambda *a: {})
+    monkeypatch.setattr(orchestrator, 'inspect_output', lambda *a: {'allowed': True, 'actual_duration_ms': 2000})
+    result = orchestrator.execute_batch(project, manifest, config, progress=race)['requests'][request.request_id]
+    assert result['status'] == 'qc_passed' and result['fingerprint'] == before
+    assert before != orchestrator._request_fingerprint(project, request, config)
+    frame = _extract_frame(Path(result['output']), 1.0, tmp_path / 'batch.png')
+    assert _bright_pixels_in_band(frame, 1350, 1680) > 400

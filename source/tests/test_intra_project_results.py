@@ -125,7 +125,8 @@ def test_strict_emphasis_failure_remains_typed_in_production_results(workspace, 
     manifest = BatchManifest.model_validate(raw)
     monkeypatch.setattr(o, 'resolve_full_episodes', lambda m, p: m)
     monkeypatch.setattr(o, 'validate_manifest_sources', lambda *a: None)
-    monkeypatch.setattr(o, '_request_fingerprint', lambda *a: 'fixture')
+    monkeypatch.setattr(o, 'resolve_render_sources', lambda *a: ({}, {}))
+    monkeypatch.setattr(o, '_request_fingerprint', lambda *a, **kw: 'fixture')
     monkeypatch.setattr(semantic, '_request_analysis', lambda *a: {
         **RESPONSE, 'highlights': [{'phrase': 'rewritten queen', 'occurrence': 1, 'role': 'identity'}]})
     def render(project, request, timeline, staged, config, **options):
@@ -150,7 +151,8 @@ def test_selected_orchestrator_isolates_sources_results_and_resolved_manifest(wo
     checked = []
     monkeypatch.setattr(o, 'resolve_full_episodes', lambda m, p: m)
     monkeypatch.setattr(o, 'validate_manifest_sources', lambda m, p: checked.append([r.request_id for r in m.requests]))
-    monkeypatch.setattr(o, '_request_fingerprint', lambda *a: 'fixture')
+    monkeypatch.setattr(o, 'resolve_render_sources', lambda *a: ({}, {}))
+    monkeypatch.setattr(o, '_request_fingerprint', lambda *a, **kw: 'fixture')
     def render(project, request, timeline, staged, config, **kw):
         staged.write_bytes(b'video'); return {'expected_duration_ms': 1000, 'stage_seconds': {}}
     monkeypatch.setattr(o, 'render_request', render)
@@ -242,7 +244,8 @@ def test_empty_request_selection_retains_legacy_all_requests(workspace, monkeypa
     path, raw, rid = two_requests(imported())
     monkeypatch.setattr(o, 'resolve_full_episodes', lambda m, p: m)
     monkeypatch.setattr(o, 'validate_manifest_sources', lambda *a: None)
-    monkeypatch.setattr(o, '_request_fingerprint', lambda *a: 'fixture')
+    monkeypatch.setattr(o, 'resolve_render_sources', lambda *a: ({}, {}))
+    monkeypatch.setattr(o, '_request_fingerprint', lambda *a, **kw: 'fixture')
     def fail(*a, **kw): raise RuntimeError('fixture render unavailable')
     monkeypatch.setattr(o, 'render_request', fail)
     result = o.execute_batch(workspace, BatchManifest.model_validate(raw), {}, request_ids=[], output_dir=path / 'production')

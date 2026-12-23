@@ -247,7 +247,8 @@ def test_download_keeps_legacy_video_and_cache_hit(workspace, monkeypatch):
 
 
 @pytest.mark.integration
-def test_download_reports_current_episode_progress_and_resets_after_completion(workspace, monkeypatch):
+@pytest.mark.parametrize('fallback', [False, True])
+def test_download_reports_current_episode_progress_and_resets_after_completion(workspace, monkeypatch, fallback):
     import exactcut.source_cache as source_cache
     from exactcut.models import BatchManifest, CutRequest, TimelineItem
     cache_root = workspace / 'sources'
@@ -268,7 +269,12 @@ def test_download_reports_current_episode_progress_and_resets_after_completion(w
     write_json_atomic(project / 'project.json', {'project_id': '101573'})
     directory = cache_root / '101573'
     directory.mkdir(parents=True)
-    video = directory / 'EP1.mp4'
+    video = directory / ('clean/EP1.mp4' if fallback else 'EP1.mp4')
+    if fallback:
+        video.parent.mkdir()
+        srt = directory / 'subtitles/en-US/EP1.srt'
+        srt.parent.mkdir(parents=True)
+        srt.write_text('00:00:00,000 --> 00:00:01,000\nHi')
 
     def fake_ensure(drama_id, episodes, on_progress=None, refresh_subtitles=False):
         assert drama_id == '101573'

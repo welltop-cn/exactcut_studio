@@ -68,7 +68,11 @@ def main():
             _source_not_found(f'{drama}/{episode} 缺少 {locale} 字幕文件')
         print(json.dumps({'status': 'ok', 'key': key, 'etag': meta['etag'], 'bytes': meta['bytes']}))
         return
-    drama, episode, destination = args
+    head_only = args[0] == 'head-episode'
+    if head_only:
+        drama, episode = args[1:]
+    else:
+        drama, episode, destination = args
     check_drama(drama)
     check_episode(episode)
     store = _load_store()
@@ -77,9 +81,10 @@ def main():
         key = f'{_SOURCE_PREFIX}/{drama}/{episode}.mp4'
         if store.head_meta(key, source=True) is None:
             _source_not_found(f'{drama}/{episode} 正片不存在')
-        store.download(key, Path(destination), source=True)
-        return
-    store.download(key, Path(destination))
+        if not head_only:
+            store.download(key, Path(destination), source=True)
+    elif not head_only:
+        store.download(key, Path(destination))
 
 
 if __name__ == '__main__':

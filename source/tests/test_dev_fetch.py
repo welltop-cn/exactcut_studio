@@ -45,3 +45,25 @@ def test_missing_source_subtitle(monkeypatch, tmp_path, capsys):
         dev_fetch.main()
     assert exc.value.code == 44
     assert json.loads(capsys.readouterr().out)['code'] == 'source_not_found'
+
+
+@pytest.mark.parametrize('available', ['target', 'source', None])
+def test_head_episode_is_read_only(monkeypatch, capsys, available):
+    seen = []
+
+    def head(key, *, source=False):
+        seen.append(key)
+        return {} if available == ('source' if source else 'target') else None
+
+    monkeypatch.setattr(dev_fetch, 'environment', lambda: 'development')
+    monkeypatch.setattr(dev_fetch, 'require_material_fetch', lambda: None)
+    monkeypatch.setattr(dev_fetch, '_load_store', lambda: SimpleNamespace(head_meta=head))
+    monkeypatch.setattr(dev_fetch.sys, 'argv', ['dev_fetch', 'head-episode', '101805', 'EP1'])
+    if available:
+        dev_fetch.main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            dev_fetch.main()
+        assert exc.value.code == 44
+        assert json.loads(capsys.readouterr().out)['code'] == 'source_not_found'
+    assert seen == ['assets/101805/video/EP1.mp4', 'tb/tbl5wK7ykMP9ZNKb/101805/EP1.mp4'][:1 if available == 'target' else 2]

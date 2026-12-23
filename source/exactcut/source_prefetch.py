@@ -145,8 +145,11 @@ def cached(drama, episode, *, language='en'):
     lang = normalize_language(language)
     root = source_cache.source_root() / drama
     embedded = root / (episode + '.mp4')
-    if lang == 'en' and embedded.is_file() and not embedded.is_symlink():
-        return _video_cached(embedded)
+    if lang == 'en':
+        if embedded.is_file() and not embedded.is_symlink():
+            return _video_cached(embedded)
+        if has_embedded(drama, episode):
+            return True  # Legacy project-local videos have no shared cache metadata.
     return _video_cached(root / 'clean' / embedded.name) and _subtitle_cached(drama, episode, lang)
 
 
@@ -177,7 +180,6 @@ def status(path, drama, episodes, jobs, manifest, *, language=None):
         language if language is not None
         else getattr(manifest, 'subtitle_language', None) or desired_doc.get('subtitle_language')
     )
-    clean = uses_clean_source(lang)
     frame_episodes = set(getattr(manifest, 'frame_episodes', set()) or ())
     if not frame_episodes and normalize_language(desired_doc.get('subtitle_language')) == lang:
         frame_episodes = set(desired_doc.get('frame_episodes') or ())
@@ -201,7 +203,7 @@ def status(path, drama, episodes, jobs, manifest, *, language=None):
             elif state['status'] == 'waiting' and job.get('status') in {'queued', 'running'}:
                 state.update(status='queued')
         if episode in frame_episodes:
-            if frame_index_ready(path, drama, episode, language=lang) and (not clean or _subtitle_cached(drama, episode, lang)):
+            if frame_index_ready(path, drama, episode, language=lang) and cached(drama, episode, language=lang):
                 state.update(status='ready')
                 state.pop('error_info', None)
             elif state['status'] in {'downloading', 'indexing'}:
@@ -266,7 +268,7 @@ def format_episode_progress(state):
 def episode_readiness_message(path, drama, episode, *, language='en'):
     """Explain why a frame-index save failed for one episode."""
     lang = normalize_language(language)
-    if frame_index_ready(path, drama, episode, language=lang):
+    if frame_index_ready(path, drama, episode, language=lang) and cached(drama, episode, language=lang):
         return f'{episode} 已就绪'
     desired = read_json(path / 'source-prefetch.json') if (path / 'source-prefetch.json').exists() else {}
     saved = None

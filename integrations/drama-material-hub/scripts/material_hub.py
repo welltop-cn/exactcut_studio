@@ -551,8 +551,14 @@ class OssStore:
         bucket = self.source if source else self.target
         try:
             meta = bucket.head_object(key)
+        except oss2.exceptions.NoSuchBucket:
+            raise
         except oss2.exceptions.NoSuchKey:
             return None
+        except oss2.exceptions.NotFound as exc:
+            if getattr(exc, "code", "") in ("", "NoSuchKey"):
+                return None
+            raise
         return {
             "etag": str(getattr(meta, "etag", "") or "").strip('"'),
             "bytes": int(getattr(meta, "content_length", 0) or 0),
@@ -608,8 +614,14 @@ class OssStore:
                 path.write_bytes(data)
                 etag = str(getattr(resp, "etag", "") or (getattr(resp, "headers", {}) or {}).get("ETag", "")).strip('"')
                 return {"etag": etag, "bytes": len(data)}
+            except oss2.exceptions.NoSuchBucket:
+                raise
             except oss2.exceptions.NoSuchKey:
                 return None
+            except oss2.exceptions.NotFound as exc:
+                if getattr(exc, "code", "") in ("", "NoSuchKey"):
+                    return None
+                raise
             except (requests.exceptions.RequestException, oss2.exceptions.RequestError):
                 if attempt == 3:
                     raise
@@ -2441,6 +2453,22 @@ def _source_not_found(error: str) -> int:
     return 44
 
 
+def _embedded_key(hub: MaterialHub, drama_id: str, label: str) -> str | None:
+    target = hub.target_key(drama_id, f"video/{label}.mp4")
+    if hub.oss.head_meta(target) is not None:
+        return target
+    source = f"{SOURCE_PREFIX}/{drama_id}/{label}.mp4"
+    return source if hub.oss.head_meta(source, source=True) is not None else None
+
+
+def run_head_episode(args: argparse.Namespace) -> int:
+    drama_id = normalize_drama_id(args.drama_id)
+    label = episode_label(args.episode)
+    if _embedded_key(MaterialHub(dry_run=True), drama_id, label) is None:
+        return _source_not_found(f"{label} 源片不存在")
+    return 0
+
+
 def run_fetch_episode(args: argparse.Namespace) -> int:
     """Download one episode file to dest. Used by Exact Cut as drama_id episode dest."""
     drama_id = normalize_drama_id(args.drama_id)
@@ -2448,12 +2476,11 @@ def run_fetch_episode(args: argparse.Namespace) -> int:
     dest = Path(args.dest)
     hub = MaterialHub(dry_run=False)
     target_key = hub.target_key(drama_id, f"video/{label}.mp4")
-    if hub.oss.head_meta(target_key) is None:
-        source_key = f"{SOURCE_PREFIX}/{drama_id}/{label}.mp4"
-        if hub.oss.head_meta(source_key, source=True) is None:
-            return _source_not_found(f"{label} 源片不存在")
-        if not hub.oss.copy_source(source_key, target_key):
-            raise HubError(f"{label} 源片不存在")
+    key = _embedded_key(hub, drama_id, label)
+    if key is None:
+        return _source_not_found(f"{label} 源片不存在")
+    if key != target_key and not hub.oss.copy_source(key, target_key):
+        raise HubError(f"{label} 源片不存在")
     hub.oss.download(target_key, dest)
     return 0
 
@@ -2572,6 +2599,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"不向飞书群「{FEISHU_NOTIFY_CHAT_NAME}」发送结果卡片",
     )
 
+    head_parser = subparsers.add_parser("head-episode", help="只读检查带英字正片是否存在")
+    head_parser.add_argument("drama_id")
+    head_parser.add_argument("episode")
+
     fetch_parser = subparsers.add_parser(
         "fetch-episode",
         help="把一集正片下载到指定路径",
@@ -2622,6 +2653,8 @@ def main() -> int:
             code = run_automatic(args, cron=False)
         elif args.command == "cron":
             code = run_automatic(args, cron=True)
+        elif args.command == "head-episode":
+            code = run_head_episode(args)
         elif args.command == "fetch-episode":
             code = run_fetch_episode(args)
         elif args.command == "fetch-clean-episode":

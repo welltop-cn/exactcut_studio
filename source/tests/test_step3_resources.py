@@ -326,7 +326,8 @@ def test_orchestrator_preserves_deferred_stage_as_retryable(workspace, monkeypat
     manifest = BatchManifest.model_validate(read_json(workflow.folder(batch['id'])/'confirmed.json'))
     monkeypatch.setattr(orchestrator, 'resolve_full_episodes', lambda manifest, *a: manifest)
     monkeypatch.setattr(orchestrator, 'validate_manifest_sources', lambda *a: None)
-    monkeypatch.setattr(orchestrator, '_request_fingerprint', lambda *a: 'fixture')
+    monkeypatch.setattr(orchestrator, 'resolve_render_sources', lambda *a: ({}, {}))
+    monkeypatch.setattr(orchestrator, '_request_fingerprint', lambda *a, **kw: 'fixture')
     monkeypatch.setattr(orchestrator, 'render_request', Mock(side_effect=ResourceDeferred(1234)))
     output = workspace/'results'
     with pytest.raises(ResourceDeferred): orchestrator.execute_batch(workspace, manifest, {}, output_dir=output)

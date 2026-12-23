@@ -1100,6 +1100,8 @@ def download(path, manifest, project):
             directory = (source_root() / manifest.drama_id / 'clean') if clean else (source_root() / manifest.drama_id)
             for required in plan['required']:
                 video = directory / f'{required}.mp4'
+                if not clean and not video.is_file():
+                    video = directory / 'clean' / video.name
                 try:
                     total_bytes += video.stat().st_size
                     total_files += 1

@@ -245,8 +245,8 @@ def _dialogue_text(text: str, lang: str, episode: str) -> str:
     if fonts.dialogue_profile_for_language(lang) != 'default':
         return text
     visible = ''.join(ch for ch in text if ch == '\n' or (
-        unicodedata.category(ch) not in {'Cc', 'Cf'} and ch != '\ufe0f'))
-    symbols = {ch for ch in visible if unicodedata.category(ch) == 'So' or '🏻' <= ch <= '🏿'}
+        unicodedata.category(ch) not in {'Cc', 'Cf'} and not 0xFE00 <= ord(ch) <= 0xFE0F))
+    symbols = {ch for ch in visible if unicodedata.category(ch) in {'So', 'Me'} or '🏻' <= ch <= '🏿'}
     missing = set(fonts.missing_glyphs(fonts.font_path('default'), ''.join(symbols))) if symbols else set()
     cleaned = ''.join(ch for ch in visible if ch not in missing)
     if cleaned != text:
@@ -633,7 +633,15 @@ def build_unit_dialogue_concat(
     """
     if not cues or clip_duration_ms <= 0:
         return None
-    frame_cues, total_frames = quantize_cues_to_frames(cues, clip_duration_ms, fps=fps)
+    lang = normalize_language(language)
+    normalized = []
+    for cue in cues:
+        text = _dialogue_text(cue.text, lang, episode)
+        if text.strip():
+            normalized.append(Cue(cue.start_ms, cue.end_ms, text))
+    if not normalized:
+        return None
+    frame_cues, total_frames = quantize_cues_to_frames(normalized, clip_duration_ms, fps=fps)
     if not frame_cues:
         return None
     work_dir.mkdir(parents=True, exist_ok=True)

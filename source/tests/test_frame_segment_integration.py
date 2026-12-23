@@ -53,3 +53,30 @@ def test_incomplete_frame_row_with_caption_is_not_silently_dropped(source):
     data['rows'][0]['clips'].append(frame_clip(episode='',start_f='000',end_s='00',end_f='000',segment_caption={'text':'keep','duration_ms':500}))
     source_frames.prepare(path,data,'EP1')
     assert intake.validate_draft(data,str(path/'source.xlsx'))[1]
+
+
+def test_frame_index_cannot_hide_corrupt_english_fallback_subtitle(source, monkeypatch, tmp_path):
+    from exactcut import source_prefetch
+    from exactcut.util import write_json_atomic
+    _, item, _, video = source
+    path = w.folder(item['id'])
+    root = tmp_path / 'shared'
+    monkeypatch.setenv('EXACTCUT_SOURCE_ROOT', str(root))
+    clean = root / '101573/clean/EP1.mp4'
+    clean.parent.mkdir(parents=True)
+    video.rename(clean)
+    subtitle = root / '101573/subtitles/en-US/EP1.srt'
+    subtitle.parent.mkdir(parents=True)
+    subtitle.write_text('00:00:00,000 --> 00:00:01,000\nHi')
+    for file in (clean, subtitle):
+        write_json_atomic(file.with_suffix('.json'), {'complete': True, 'bytes': file.stat().st_size})
+    data = draft(frame_clip())
+    source_frames.prepare(path, data, 'EP1')
+    drama, episodes, manifest = source_prefetch.snapshot(data)
+
+    def status():
+        return source_prefetch.status(path, drama, episodes, [], manifest)['episodes'][0]['status']
+
+    assert status() == 'ready'
+    subtitle.write_bytes(b'!' * subtitle.stat().st_size)
+    assert status() == 'waiting'
