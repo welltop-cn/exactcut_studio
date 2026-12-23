@@ -14,6 +14,7 @@
 
 | 时间 | 类型 | 应用版本 | 内容 | 详细记录 |
 | --- | --- | --- | --- | --- |
+| 2026-12-23 11:27 | 应用发布 | `f773d1b`（`us-east-20261223-originals-srt-f773d1b`） | 原片下载支持无字幕视频与可选多语言 SRT、切换项目停止下载、OSS 列表缩窄与连接释放及 ZIP 显式错误处理；发布前清理漂移验证基座并恢复稳定版 `linux-ops`。本机定向 89/默认单元 1746（1 跳过）/原片 Chromium UI 23 通过；Linux 隔离全量 2647 通过（464 跳过、0 失败）、Linux Chromium 原片 UI 23 通过。配置与挂载不变，公网/内网 healthz、`app.js` 哈希、未登录 401 及 `101689`（60 集无字幕+8 语种各 60 集 SRT+ZIP）/ `101743`（30 集内嵌+0 无字幕/SRT）容器只读核验通过，未触发 FBBM/飞书/OSS 写入；回滚前驱保留 `us-east-20261127-multilingual-62d93fc` | 见下方发布与回滚记录 |
 | 2026-11-12 23:34 | 三分支发布、应用告警切换及真实配置验收 | `c37af22` | 重点单条重试、父项目链接和应用告警已合 main 并推送；本机 3041、Linux 2600、Chromium 428+7 通过（有重叠）。真实两项目各两条成片及单条重制通过，成功兄弟文件 SHA/mtime 不变；告警合并真实回执通过，外部探活保留、日志扫描/root feed 关闭。未交付 FBBM/飞书表，原项目不变，临时账号已停用 | [发布与线上验收](verification/production-alerts-hook-2026-11-12.md) |
 | 2026-11-11 21:51 | 应用发布及真实配置验收 | `7383715` | F5–F9 下载与坏报告隔离修复；本机 2974、Linux 2533、Chromium 428+7 通过（有重叠）。测试账号复制两个真实项目各两条配置，真实下载切剧号/项目、短文件保护、目录选择准入和 Hook 队列通过；原项目不变，未上传 FBBM 或写飞书表，临时账号已停用，配置不变 | [发布与真实配置验收](verification/production-recovery-download-2026-11-11.md) |
 | 2026-11-11 07:14 | 应用发布及生产验收 | `2fb979a` | 四项复盘修复已合 main 并 push；本机 2950、Linux 2520、Chromium 417+7 通过（有重叠）。真实 Hook 编辑/晚回包/删除归属、两条成片 OSS 播放、EP46 完整读取通过；新 4 个 OSS 对象身份核验通过，交付为 0，临时账号已停用。按原清单恢复上轮 8 个测试 OSS 副本，配置不变 | [发布与生产验收](verification/production-followup-2026-11-11.md) |
@@ -33,6 +34,8 @@
 | 2026-11-02 17:38 | 凭据与连接配置 | 保持 `8216c27` | 同步 OpenAI key/base URL，重启原版本；限额保持 60/5 | [11 月 2 日配置变更](archive/verification/production-config-change-2026-11-02.md) |
 | 2026-11-02 17:32 | 运行配置 | 保持 `8216c27` | AI 共享额度 6/1 → 60/5，即时生效 | [11 月 2 日配置变更](archive/verification/production-config-change-2026-11-02.md) |
 | 2026-10-31 | 应用发布 | `8216c277f27fd88040944faae77a9e82a15be765` | 下方字幕识别及主动打开时间轴等；前驱 `us-east-20261030-reviewed-ea3db64` | [正式发布及验证](archive/verification/bottom-subtitles-production-2026-10-31.md) |
+
+2026-12-23 11:27 发布后实读的应用 release 为 `us-east-20261223-originals-srt-f773d1b`，commit `f773d1b378a8c1c3d88157e22b7e9f95ad97b9c5`，镜像 `sha256:47e9c9d4a6e466dd88b8d5249bcf8afe7aa54512b06b13ba2a8662d1f11c0895`（具备完整协议标签且不含测试工具）；内网与公网 `/home/healthz` 均返回 `status=ok`、`worker_alive=true`、`maintenance=false`，三份生产配置（`runtime.json`、`production.env`、`deployment.json`）SHA-256 与容器挂载、nginx 配置完全未变，公网 `/home/app.js` 哈希与 `f773d1b` 字节一致，未登录访问 `/home/api/batches/.../originals/subtitles` 返回 401，启动日志无 `error`/`critical`。保留的上一可回滚版本为 `us-east-20261127-multilingual-62d93fc`（commit `62d93fc50383617a2a3d10a309f0e23d8ff22bae`，镜像 `sha256:15dcad76c9facf4687891a4517c4a2ba6e13a384496869d3b89d37cb4cc69478`），一键回滚命令：`/srv/exactcut/bin/linux-ops rollback us-east-20261127-multilingual-62d93fc`。未执行外部 FBBM/飞书/OSS 写入。
 
 2026-11-07 15:49 发布后实读的应用 release 为 `us-east-20261107-first-load-f40e59f`，commit `f40e59fe4c91e6743f97f497e537ecc2027b91fe`；健康正常、worker 存活、maintenance=false，生产配置保持原值。此前 12:09 发布的 `us-east-20261107-main-824cfb5` 为保留的 previous。此结论对应该次发布后的核验时刻。
 
