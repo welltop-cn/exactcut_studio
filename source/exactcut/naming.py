@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 
+from .dialogue_subtitles import SUBTITLE_LOCALES, normalize_language
 from .errors import ValidationError
 
 
 MATERIAL_RE = re.compile(
-    r"^(?P<date>\d{8})_(?P<type>type[A-Za-z0-9]+)_(?P<creator1>[^_]+)_(?P<creator2>[^_]+)_(?P<seq>\d+)_#(?P<novel_id>\d+)#(?:_(?P<lang>ja|ko))?\.mp4$"
+    r"^(?P<date>\d{8})_(?P<type>type[A-Za-z0-9]+)_(?P<creator1>[^_]+)_(?P<creator2>[^_]+)_"
+    r"(?P<seq>\d+)_#(?P<novel_id>\d+)#(?:_(?P<lang>" + "|".join(SUBTITLE_LOCALES) + r"))?\.mp4$"
 )
 
 
@@ -38,7 +40,6 @@ def build_material_filename(
     *,
     subtitle_language: str = "en",
 ) -> str:
-    from .dialogue_subtitles import normalize_language
     if str(creator2).strip().lower() == 'agent':
         creator2 = 'agent'
     lang = normalize_language(subtitle_language)
@@ -55,7 +56,7 @@ def validate_material_filename(filename: str) -> dict[str, str]:
     match = MATERIAL_RE.fullmatch(filename)
     if not match:
         raise ValidationError(
-            "文件名不符合 {date}_type{X}_{编导姓名}_{creator2}_{seq}_#{novel_id}#[_{ja|ko}].mp4："
+            "文件名不符合 {date}_type{X}_{编导姓名}_{creator2}_{seq}_#{novel_id}#[_语言代码].mp4："
             f"{filename}"
         )
     parsed = match.groupdict()

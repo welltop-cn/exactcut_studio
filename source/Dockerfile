@@ -41,6 +41,7 @@ EXPOSE 8792
 ENTRYPOINT ["/entrypoint.sh"]
 
 FROM runtime-base AS runtime
+LABEL io.exactcut.subtitle-protocol="2"
 
 COPY source/docker/entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh

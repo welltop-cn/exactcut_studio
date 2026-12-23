@@ -89,7 +89,7 @@ def test_managed_prefetch_worker_and_archive_fence(managed_editor, monkeypatch):
     assert call(app, 'POST', f'/api/batches/{path.name}/sources', {'draft': state['draft']})[0] == 200
     job = list(web.stored_jobs())[0]
     calls = []
-    monkeypatch.setattr(source_cache, 'ensure', lambda drama, episodes, **kw: calls.extend(episodes))
+    monkeypatch.setattr(source_cache, 'ensure_english_with_fallback', lambda drama, episodes, **kw: calls.extend(episodes))
     assert source_prefetch.run(path.name, job['id']) == 0
     assert calls == job['episodes']
     m.control(path, 'archive', {'revision': state['revision'], 'mutation_id': uuid.uuid4().hex})

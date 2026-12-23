@@ -221,7 +221,7 @@ def test_clearing_drama_cancels_queued_downloads_without_changing_draft(console,
     status, _, body = request(app, 'POST', f"/home/api/batches/{item['id']}/sources",
                               {'cancel': True}, headers)
     assert status == 200 and json.loads(body)['episodes'] == []
-    monkeypatch.setattr(cache, 'ensure', lambda *a, **k: pytest.fail('Cancelled source was fetched'))
+    monkeypatch.setattr(cache, 'ensure_english_with_fallback', lambda *a, **k: pytest.fail('Cancelled source was fetched'))
     assert source_prefetch.run(job['batch_id'], job['id']) == 0
     assert ('101573', 'EP1') not in cache.named_episodes()
     web.finish_job(job, 0)
@@ -261,7 +261,7 @@ def test_obsolete_queued_drama_is_skipped_and_failed_download_needs_explicit_ret
     old = jobs()[0]
     second = copy.deepcopy(first); second['drama_id'] = '101574'
     prefetch(console, second)
-    monkeypatch.setattr(cache, 'ensure', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('fixture failure')))
+    monkeypatch.setattr(cache, 'ensure_english_with_fallback', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('fixture failure')))
     assert source_prefetch.run(old['batch_id'], old['id']) == 0
     web.finish_job(old, 0)
     active = next(job for job in jobs() if job['project'] == '101574')
@@ -368,3 +368,32 @@ assert.equal(vm.runInContext('mergedTiming(local,server).segments[0].error',timi
 '''
     result = subprocess.run([node, '-e', script], input=json.dumps(source), text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_prefetch_rechecks_expired_english_pair_only_once(console, monkeypatch):
+    from exactcut import source_prefetch
+    from exactcut.util import write_json_atomic
+    monkeypatch.setattr('exactcut.timing_review.source_duration', lambda p, **kw: 9000)
+    monkeypatch.setattr('exactcut.material_download.validate_downloaded_video', lambda p: None)
+    monkeypatch.setattr(cache, '_remote_subtitle_etag', lambda *a: 'etag')
+    root = cache.source_root() / '101573'
+    for path, body in [(root / 'clean/EP1.mp4', b'clean'),
+                       (root / 'subtitles/en-US/EP1.srt', b'00:00:00,000 --> 00:00:01,000\nHi')]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        write_json_atomic(path.with_suffix('.json'), {'complete': True, 'bytes': len(body), 'etag': 'etag'})
+    calls = []
+
+    def missing(*args):
+        calls.append(args[2])
+        raise cache.SourceNotFoundError('EP1')
+
+    monkeypatch.setattr(cache, '_run_fetch', missing)
+    _, result = prefetch(console, draft_with('EP1'))
+    assert result['episodes'][0]['status'] == 'queued'
+    job, = jobs()
+    assert source_prefetch.run(job['batch_id'], job['id']) == 0
+    web.finish_job(job, 0)
+    _, result = prefetch(console, draft_with('EP1'))
+    assert result['episodes'][0]['status'] == 'ready'
+    assert calls == ['EP1'] and len(jobs()) == 1

@@ -20,12 +20,12 @@ from .dialogue_subtitles import (
     dialogue_style_identity,
     normalize_language,
     parse_srt_bytes,
-    subtitle_locale,
-    uses_clean_source,
+    srt_locale_for_language,
 )
 from .errors import ValidationError
-from .fonts import font_for_text, font_path, font_sha256, has_cjk_or_kana, has_hangul, load_font
-from .media import resolve_episode_subtitle, resolve_source_video, run_checked, duration_ms, ffprobe
+from .fonts import text_profile, font_for_text, font_path, font_sha256, has_cjk_or_kana, has_hangul, load_font
+from . import media
+from .media import ResolvedEpisodeSource, run_checked, duration_ms, ffprobe
 from .source_cache import hold_shared_for, shared_for
 from .hook_visual import resolve_hook_visual, render_personalized_hook_png
 from .hook_emphasis import resolve_emphasis, manual_emphasis, plain_hook
@@ -40,7 +40,7 @@ from .segment_effects import cut_timeline, has_effects, effect_plan, video_frame
 def _font(size: int, *, text: str = '', language: str = 'en') -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     lang = normalize_language(language)
     if lang != 'en' and text:
-        return load_font(font_for_text(text, language=lang, default_profile='title_card', strict=True), size)
+        return load_font(font_for_text(text, language=lang, default_profile=text_profile(lang), strict=True), size)
     return load_font(font_path('title_card'), size)
 
 
@@ -111,7 +111,28 @@ def _make_card_png(path: Path, text: str, width: int, height: int, *, language: 
     title_card_image(text, width, height, language=language).save(path)
 
 
-def _render_episode_unit(source: Path, start_ms: int, end_ms: int, output: Path, render: dict[str, Any],
+def _render_episode_unit(episode: str, start_ms: int, end_ms: int, output: Path, render: dict,
+                         *, language: str, resolved_map: dict[str, ResolvedEpisodeSource],
+                         subtitle_snapshots: dict[str, bytes], parsed_srts: dict[str, list]) -> None:
+    resolved = resolved_map[episode]
+    hold_shared_for(resolved.video)
+    concat = None
+    if resolved.variant == 'clean':
+        if episode not in parsed_srts:
+            try:
+                parsed_srts[episode] = parse_srt_bytes(subtitle_snapshots[episode], episode=episode)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+        cues = clip_cues(parsed_srts[episode], start_ms, end_ms)
+        if cues:
+            concat = build_unit_dialogue_concat(
+                cues, end_ms - start_ms, language, int(render['width']), int(render['height']),
+                output.parent / f'{output.stem}-dialogue', fps=render['fps'], episode=episode,
+            )
+    _encode_episode_unit(resolved.video, start_ms, end_ms, output, render, dialogue_concat=concat)
+
+
+def _encode_episode_unit(source: Path, start_ms: int, end_ms: int, output: Path, render: dict[str, Any],
                          *, dialogue_concat: Path | None = None) -> None:
     duration = (end_ms - start_ms) / 1000
     if duration <= 0:
@@ -285,7 +306,7 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
                 frames: list[bytes] | None = None, cache_dir: Path | None = None,
                 preview_decision: dict | None = None, normalized_input: bool = False,
                 segment_plan: dict | None = None, brand_png: Path | None = None,
-                hook_floor: float = 0, language: str = 'en') -> dict[str, Any] | None:
+                hook_floor: float = 0, language: str = 'en', has_dialogue_overlay: bool = False) -> dict[str, Any] | None:
     if not hook_text.strip():
         if segment_plan is not None:
             apply_effects(input_video, output, render, work, segment_plan, brand=brand_png, language=language)
@@ -302,7 +323,7 @@ def _apply_hook(input_video: Path, hook_text: str, output: Path, render: dict[st
     elif options is not None:
         overlay, decision = presentation(hook_text, emphasis, options, frames or [], work,
                                          cache_dir or work/'placement', int(render['width']), int(render['height']),
-                                         language=language)
+                                         language=language, has_dialogue_overlay=has_dialogue_overlay)
     else:
         style = str(render.get("hook_style", "auto"))
         decision = resolve_hook_visual({"hook_text": hook_text}, input_video, work,
@@ -370,7 +391,7 @@ def _assert_clean_source_path(source: Path, episode: str, language: str, *, dram
 def _assert_subtitle_source_path(subtitle: Path, episode: str, language: str, *, drama_id: str | None = None) -> None:
     resolved = subtitle.resolve()
     root_resolved = source_root().resolve()
-    locale = subtitle_locale(language)
+    locale = srt_locale_for_language(language)
     if subtitle.is_symlink() or not locale:
         raise ValidationError(f'{episode} 在 {language} 模式下字幕路径无效：{subtitle.name}')
     if drama_id:
@@ -382,24 +403,44 @@ def _assert_subtitle_source_path(subtitle: Path, episode: str, language: str, *,
             raise ValidationError(f'{episode} 在 {language} 模式下必须使用共享字幕缓存（当前路径异常：{subtitle}）')
 
 
+def resolve_render_sources(project_dir: Path, timeline: list[dict], language: str, *, allow_missing=False):
+    drama_id = project_dir.name if project_dir.name.isdigit() else None
+    resolved_map: dict[str, ResolvedEpisodeSource] = {}
+    subtitle_snapshots: dict[str, bytes] = {}
+    for episode in dict.fromkeys(item['episode'] for item in timeline if item['type'] == 'episode'):
+        try:
+            resolved = media.resolve_episode_source(project_dir, episode, language=language)
+        except media.MissingSourceError:
+            if allow_missing:
+                continue
+            raise
+        resolved_map[episode] = resolved
+        if resolved.subtitle is not None:
+            _assert_clean_source_path(resolved.video, episode, language, drama_id=drama_id)
+            _assert_subtitle_source_path(resolved.subtitle, episode, language, drama_id=drama_id)
+            with shared_for(resolved.subtitle):
+                protect_path(resolved.subtitle)
+                subtitle_snapshots[episode] = resolved.subtitle.read_bytes()
+    return resolved_map, subtitle_snapshots
+
+
 def source_fingerprints(
     project_dir: Path,
     timeline: list[dict],
     source_cache=None,
     *,
     language: str = 'en',
+    resolved_map: dict[str, ResolvedEpisodeSource] | None = None,
     subtitle_snapshots: dict[str, bytes] | None = None,
 ) -> list[dict]:
-    lang = normalize_language(language)
-    clean = uses_clean_source(lang)
-    drama_id = project_dir.name if project_dir.name.isdigit() else None
-    sources = {}
-    for item in timeline:
-        if item['type'] != 'episode' or item['episode'] in sources:
-            continue
-        source = resolve_source_video(project_dir, item['episode'], language=lang)
-        if clean:
-            _assert_clean_source_path(source, item['episode'], lang, drama_id=drama_id)
+    if resolved_map is None:
+        resolved_map, snapshots = resolve_render_sources(project_dir, timeline, language)
+        if subtitle_snapshots is not None:
+            subtitle_snapshots.update(snapshots)
+        subtitle_snapshots = snapshots
+    sources = []
+    for episode, resolved in resolved_map.items():
+        source = resolved.video
         with shared_for(source):
             protect_path(source)
             stat = source.stat()
@@ -408,28 +449,11 @@ def source_fingerprints(
             digest = cached['sha256'] if cached and cached['identity'] == identity else file_sha256(source)
         if source_cache is not None:
             source_cache[str(source)] = {'identity':identity,'sha256':digest}
-        entry: dict[str, Any] = {'episode':item['episode'], 'sha256':digest}
-        if clean:
-            subtitle = resolve_episode_subtitle(project_dir, item['episode'], language=lang)
-            _assert_subtitle_source_path(subtitle, item['episode'], lang, drama_id=drama_id)
-            with shared_for(subtitle):
-                protect_path(subtitle)
-                sub_stat = subtitle.stat()
-                sub_identity = (sub_stat.st_ino, sub_stat.st_size, sub_stat.st_mtime_ns)
-                if subtitle_snapshots is not None:
-                    # Read once under shared lock so hash and rendered dialogue bytes are mathematically identical.
-                    raw_srt = subtitle.read_bytes()
-                    sub_digest = hashlib.sha256(raw_srt).hexdigest()
-                    subtitle_snapshots[item['episode']] = raw_srt
-                else:
-                    sub_cached = (source_cache or {}).get(str(subtitle))
-                    sub_digest = (sub_cached['sha256'] if sub_cached and sub_cached['identity'] == sub_identity
-                                  else file_sha256(subtitle))
-            if source_cache is not None:
-                source_cache[str(subtitle)] = {'identity': sub_identity, 'sha256': sub_digest}
-            entry['subtitle_sha256'] = sub_digest
-        sources[item['episode']] = entry
-    return list(sources.values())
+        entry = {'episode': episode, 'sha256': digest}
+        if resolved.subtitle is not None:
+            entry['subtitle_sha256'] = hashlib.sha256(subtitle_snapshots[episode]).hexdigest()
+        sources.append(entry)
+    return sources
 
 
 @diag.traced('render')
@@ -442,8 +466,6 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     step('storage_check')
     render = config["render"]
     language = normalize_language(getattr(request, 'subtitle_language', 'en'))
-    clean = uses_clean_source(language)
-    drama_id = project_dir.name if project_dir.name.isdigit() else None
     diag.event('render.plan', request_id=getattr(request, 'request_id', None), drama_id=project_dir.name,
                hook_characters=len(request.hook_text), config_sha256=json_sha256(config),
                segments=len(safe_timeline), fps=render['fps'], width=render['width'], height=render['height'],
@@ -461,10 +483,10 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     emphasis = None
     options = getattr(request, 'hook_options', None)
     step('source_check')
-    subtitle_snapshots: dict[str, bytes] = {}
+    resolved_map, subtitle_snapshots = resolve_render_sources(project_dir, safe_timeline, language)
     sources = source_fingerprints(
         project_dir, safe_timeline, source_cache, language=language,
-        subtitle_snapshots=subtitle_snapshots if clean else None,
+        resolved_map=resolved_map, subtitle_snapshots=subtitle_snapshots,
     )
     preview_decision = approved_preview(project_dir,request,safe_timeline,sources) if options is not None else None
     if request.hook_text.strip() and render.get('hook_emphasis') == 'ai_semantic_v1':
@@ -485,11 +507,12 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
     decorated = has_effects(safe_timeline)
     identity: dict[str, Any] = {'version':3,'timeline':cut_timeline(safe_timeline),'sources':sources,
                                 'render':base_render}
+    if language != 'en' or subtitle_snapshots:
+        identity['dialogue_layer'] = dialogue_style_identity(language)
     if language != 'en':
         identity['subtitle_language'] = language
-        identity['dialogue_layer'] = dialogue_style_identity(language)
         card_fonts = sorted({
-            font_sha256(font_for_text(str(item['text']), language=language, default_profile='title_card', strict=True))
+            font_sha256(font_for_text(str(item['text']), language=language, default_profile=text_profile(language), strict=True))
             for item in safe_timeline if item['type'] == 'title_card'
         })
         if card_fonts:
@@ -528,30 +551,11 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
                     step('base_cut', segment=index+1, total=len(safe_timeline), completed=index)
                     unit = work/f'unit-{index:04d}.mp4'
                     if item['type'] == 'episode':
-                        source = resolve_source_video(project_dir,item['episode'],language=language)
-                        if clean:
-                            _assert_clean_source_path(source, item['episode'], language, drama_id=drama_id)
-                        hold_shared_for(source)
                         start_ms, end_ms = int(item['start_ms']), int(item['end_ms'])
                         duration = end_ms - start_ms
-                        dialogue_concat = None
-                        if clean:
-                            episode = item['episode']
-                            if episode not in parsed_srts:
-                                raw_srt = subtitle_snapshots[episode]
-                                try:
-                                    parsed_srts[episode] = parse_srt_bytes(raw_srt, episode=episode)
-                                except ValueError as exc:
-                                    raise ValidationError(str(exc)) from exc
-                            cues = clip_cues(parsed_srts[episode], start_ms, end_ms)
-                            if cues:
-                                dialogue_concat = build_unit_dialogue_concat(
-                                    cues, duration, language, int(render['width']), int(render['height']),
-                                    work / f'unit-{index:04d}-dialogue',
-                                    fps=render['fps'],
-                                    episode=episode,
-                                )
-                        _render_episode_unit(source, start_ms, end_ms, unit, render, dialogue_concat=dialogue_concat)
+                        _render_episode_unit(item['episode'], start_ms, end_ms, unit, render, language=language,
+                                             resolved_map=resolved_map, subtitle_snapshots=subtitle_snapshots,
+                                             parsed_srts=parsed_srts)
                     else:
                         duration = int(item['duration_ms'])
                         if language == 'en':
@@ -608,7 +612,8 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
             started = time.monotonic()
             visible=hook_duration(request.hook_text,options,meta['expected_duration_ms'])
             frames,coverage=sample_timeline_frames(project_dir,safe_timeline,work,visible,
-                                                   width=render['width'],height=render['height'],language=language)
+                                                   width=render['width'],height=render['height'],language=language,
+                                                   resolved_map=resolved_map, subtitle_snapshots=subtitle_snapshots)
             timings['frame_sampling'] = round(time.monotonic()-started,3)
         started = time.monotonic()
         step('hook_overlay', base_cache_reused=reused)
@@ -624,6 +629,7 @@ def render_request(project_dir: Path, request: Any, safe_timeline: list[dict[str
                                  options=options,frames=frames,cache_dir=project_dir/'cache/hook-placement',
                                  preview_decision=preview_decision, normalized_input=True,
                                  brand_png=brand_png, hook_floor=hook_floor, language=language,
+                                 has_dialogue_overlay=bool(subtitle_snapshots),
                                  **({'segment_plan': segment_plan} if segment_plan else {}))
         timings['hook_overlay'] = round(time.monotonic()-started,3)
         if hook_visual and coverage:hook_visual['sampling']=coverage

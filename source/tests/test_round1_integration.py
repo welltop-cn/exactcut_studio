@@ -44,7 +44,7 @@ def chain(workspace, monkeypatch):
             file.write_bytes(('source:' + drama_id + ':' + episode).encode())
             files[episode] = file
         return files
-    monkeypatch.setattr('exactcut.source_cache.ensure', fetch)
+    monkeypatch.setattr('exactcut.source_cache.ensure_english_with_fallback', fetch)
     monkeypatch.setattr('exactcut.source_cache.reused_episodes', lambda: [])
     def render(project, manifest, config, *, output_dir, progress, request_ids=None):
         render_calls.append((manifest.drama_id, output_dir))

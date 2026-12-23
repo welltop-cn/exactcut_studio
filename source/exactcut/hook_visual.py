@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 from .hook_emphasis import manual_emphasis
 from .fonts import (
     cjk_profile_for_language,
+    text_profile,
     font_for_text,
     font_path as bundled_font_path,
     has_cjk_or_kana,
@@ -224,6 +225,11 @@ _HOOK_NO_LINE_START = set('、。，．！？：；）」』】〉》〕］｝�
 _HOOK_NO_LINE_END = set('（「『【〈《〔［｛')
 
 
+def _hook_fallback(language: str, font: str = 'auto') -> str:
+    legacy = cjk_profile_for_language(language)
+    return legacy if font == 'cjk' else text_profile(language, legacy)
+
+
 def _ensure_hook_font_coverage(font_file: str, hook_text: str, language: str, fallback_profile: str) -> str:
     if str(language or 'en').strip().lower() == 'en':
         return font_file
@@ -294,7 +300,7 @@ def choose_hook_visual(
         matched = sorted(set(signals[style_id]))
         font_path = bundled_font_path(style_id)
     hook_text = str(plan.get("hook_text") or "")
-    font_path = _ensure_hook_font_coverage(font_path, hook_text, language, cjk_profile_for_language(language))
+    font_path = _ensure_hook_font_coverage(font_path, hook_text, language, _hook_fallback(language))
     reason_bits = [f"剧情匹配 {', '.join(matched[:4])}" if matched else "剧情信号较弱"]
     reason_bits.append(
         f"首帧顶部为{temperature}/{frame_profile.get('dominant_hue', 'neutral')}，"
@@ -350,7 +356,8 @@ def apply_hook_typography(decision, options, *, language: str = 'en', hook_text:
         decision['font_path'] = bundled_font_path(HOOK_FONT_PROFILES[options.font])
     if hook_text:
         decision['font_path'] = _ensure_hook_font_coverage(
-            decision['font_path'], hook_text, language, cjk_profile_for_language(language),
+            decision['font_path'], hook_text, language,
+            _hook_fallback(language, options.font),
         )
     if options.text_color:
         decision['palette'].update(base_l1=options.text_color, base_l2=options.text_color)
@@ -496,7 +503,7 @@ def validate_hook_layout(hook_text: str, video_w: int = 1080, video_h: int = 192
             path = bundled_font_path(HOOK_FONT_PROFILES[font])
         else:
             path = decision['font_path']
-        path = _ensure_hook_font_coverage(path, hook_text, language, cjk_profile_for_language(language))
+        path = _ensure_hook_font_coverage(path, hook_text, language, _hook_fallback(language, font))
         _wrap_lines(hook_text, path, video_w, video_h, font_size)
 
 

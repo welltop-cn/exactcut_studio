@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from .errors import ValidationError
-from .fonts import font_for_text, font_path, font_sha256, load_font
+from .fonts import text_profile, font_for_text, font_path, font_sha256, load_font
 from .media import ffprobe, run_checked
 from .util import file_sha256, json_sha256
 
@@ -73,7 +73,7 @@ def caption_image(text, width, height, *, language='en'):
     size = max(8, round(width * 72 / 1080))
     stroke = max(1, round(width * .002))
     font_file = (font_path('title_card') if str(language or 'en').strip().lower() == 'en'
-                 else font_for_text(text, language=language, default_profile='title_card', strict=True))
+                 else font_for_text(text, language=language, default_profile=text_profile(language), strict=True))
     font = load_font(font_file, size)
     image = Image.new('RGBA', (width, height))
     draw = ImageDraw.Draw(image)
@@ -129,7 +129,7 @@ def apply_effects(source, output, render, work, plan, *, hook=None, hook_end=0, 
     used_caption_fonts = set()
     for index, caption in enumerate(plan['captions']):
         caption_font = (font_path('title_card') if lang == 'en'
-                        else font_for_text(caption['text'], language=lang, default_profile='title_card', strict=True))
+                        else font_for_text(caption['text'], language=lang, default_profile=text_profile(lang), strict=True))
         used_caption_fonts.add(font_sha256(caption_font))
         image = caption_image(caption['text'], width, height, language=lang)
         box = image.getbbox()

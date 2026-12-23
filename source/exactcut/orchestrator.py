@@ -13,7 +13,7 @@ from . import diagnostics as diag
 from .compiler import compile_workbook
 from .dialogue_subtitles import dialogue_style_identity, normalize_language, uses_clean_source
 from .errors import ExactCutError
-from .media import resolve_episode_subtitle, resolve_episode_video, resolve_source_video, validate_manifest_sources, resolve_full_episodes
+from .media import resolve_episode_source, validate_manifest_sources, resolve_full_episodes
 from .models import BatchManifest
 from .publish import publish_to_queue, wait_until_ready
 from .qc import inspect_output
@@ -50,13 +50,16 @@ def _request_fingerprint(project_dir: Path, request: Any, config: dict[str, Any]
     language = normalize_language(getattr(request, 'subtitle_language', 'en'))
     clean = uses_clean_source(language)
     sources = []
+    resolved_map = {}
     for item in request.timeline:
         if item.type == "episode":
-            source = resolve_source_video(project_dir, str(item.episode), language=language) if clean else resolve_episode_video(project_dir, str(item.episode))
-            sources.append({"path": str(source), "sha256": _cached_sha256(source, source_cache)})
-            if clean:
-                subtitle = resolve_episode_subtitle(project_dir, str(item.episode), language=language)
-                sources.append({"path": str(subtitle), "sha256": _cached_sha256(subtitle, source_cache)})
+            if item.episode not in resolved_map:
+                resolved_map[item.episode] = resolve_episode_source(project_dir, str(item.episode), language=language)
+            resolved = resolved_map[item.episode]
+            for source in (resolved.video, resolved.subtitle):
+                if source is not None:
+                    sources.append({"path": str(source), "sha256": _cached_sha256(source, source_cache)})
+            clean = clean or resolved.subtitle is not None
     ending = getattr(request, 'ending', None)
     if ending is not None and ending.mode == 'image':
         from .ending import image_file

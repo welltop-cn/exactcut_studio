@@ -433,3 +433,101 @@ def test_catalog_refresh_stops_before_any_command(monkeypatch):
     monkeypatch.setenv('EXACTCUT_MATERIAL_FETCH_CMD', f'{sys.executable} -c "raise SystemExit(99)"')
     with pytest.raises(RuntimeError, match='catalog.json'):
         refresh()
+
+
+@pytest.mark.parametrize('status,line,missing', [
+    (44, '{"code":"source_not_found"}', True), (1, '{"code":"source_not_found"}', False),
+    (44, '{"status":"error"}', False), (44, '{"code":"source_not_found"}\nnetwork', False),
+    (44, '403', False), (5, '500', False),
+])
+def test_fetch_error_contract(tmp_path, monkeypatch, status, line, missing):
+    _fetch_env(monkeypatch, tmp_path / 'sources', tmp_path)
+    monkeypatch.setattr(cache, 'FETCH_IDLE_TIMEOUT', 1)
+    cmd = [sys.executable, '-c', f'print({line!r}); raise SystemExit({status})']
+    for fetch, args in [(cache._run_fetch, ()), (cache._run_fetch_subtitle, ('en-US',))]:
+        with pytest.raises(RuntimeError) as exc:
+            fetch(cmd, '101805', *args, 'EP1', tmp_path / 'dest')
+        assert isinstance(exc.value, cache.SourceNotFoundError) == missing
+
+
+@pytest.mark.parametrize('partial', ['clean', 'srt', 'neither'])
+def test_english_fallback_repair_recheck_and_eviction(tmp_path, monkeypatch, partial):
+    root = tmp_path / 'sources'
+    _fetch_env(monkeypatch, root, tmp_path)
+    monkeypatch.setattr('exactcut.material_download.validate_downloaded_video', lambda p: None)
+    monkeypatch.setattr(cache, '_reserve_for_fetch', lambda **kw: None)
+    drama, ep = '101805', 'EP1'
+    embedded = root / drama / 'EP1.mp4'
+    clean = root / drama / 'clean/EP1.mp4'
+    srt = root / drama / 'subtitles/en-US/EP1.srt'
+    calls = []
+    remote = 'missing'
+
+    def plant(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'video' if path != srt else b'00:00:00,000 --> 00:00:01,000\nHi')
+        write_json_atomic(path.with_suffix('.json'), {'complete': True, 'etag': 'abc', 'bytes': path.stat().st_size})
+
+    def fetch(argv, drama_id, episode, dest, progress, *, variant='embedded'):
+        calls.append(variant)
+        if variant == 'embedded':
+            if remote in {'missing', 'no_srt'}:
+                raise cache.SourceNotFoundError(ep)
+            if remote == 'timeout':
+                raise TimeoutError()
+        plant(dest)
+
+    def subtitle(argv, drama_id, locale, episode, dest):
+        calls.append(locale)
+        if remote == 'no_srt':
+            raise cache.SourceNotFoundError(ep)
+        plant(dest)
+
+    monkeypatch.setattr(cache, '_run_fetch', fetch)
+    monkeypatch.setattr(cache, '_run_fetch_subtitle', subtitle)
+    monkeypatch.setattr(cache, '_remote_subtitle_etag', lambda *a: 'changed')
+    if partial != 'neither':
+        plant(clean if partial == 'clean' else srt)
+    ensure = cache.ensure_english_with_fallback
+    assert ensure(drama, [ep]) == {ep: clean}
+    assert calls == ['embedded'] + (['en-US'] if partial != 'srt' else []) + (['clean'] if partial != 'clean' else [])
+    calls.clear()
+    assert ensure(drama, [ep], refresh_subtitles=True)[ep] == clean
+    assert calls == ['en-US']
+    meta = clean.with_suffix('.json')
+    write_json_atomic(meta, {**json.loads(meta.read_text()), 'embedded_checked_at': time.time() - 86401})
+    remote = 'timeout'
+    assert ensure(drama, [ep])[ep] == clean
+    remote = 'missing'
+    assert ensure(drama, [ep])[ep] == clean
+    assert ensure(drama, [ep])[ep] == clean
+    assert calls == ['en-US', 'embedded', 'embedded']
+    write_json_atomic(meta, {'complete': True})
+    remote = 'uploaded'
+    assert ensure(drama, [ep])[ep] == embedded
+    assert ensure(drama, [ep], refresh_subtitles=True)[ep] == embedded
+    assert calls[-2:] == ['embedded', 'embedded'] and len(calls) == 4
+    _batch(tmp_path, 'active', {'drama_id': drama, 'requests': [{'timeline': [{'type': 'episode', 'episode': ep}]}]})
+    assert cache.evict_oldest()['removed'] == 0
+    embedded.unlink()
+    srt.unlink()
+    remote = 'no_srt'
+    with pytest.raises(cache.SourceNotFoundError, match='EP1 缺少带英字原片，且无可用的英文字幕（en-US）'):
+        ensure(drama, [ep])
+
+
+def test_english_fallback_cannot_update_metadata_through_symlink(tmp_path, monkeypatch):
+    root = tmp_path / 'sources'
+    _fetch_env(monkeypatch, root, tmp_path)
+    other = tmp_path / 'other'
+    other.mkdir()
+    (other / 'EP1.mp4').write_bytes(b'video')
+    srt = root / '101805/subtitles/en-US/EP1.srt'
+    srt.parent.mkdir(parents=True)
+    srt.write_text('00:00:00,000 --> 00:00:01,000\nHi')
+    (root / '101805/clean').symlink_to(other, target_is_directory=True)
+    monkeypatch.setattr('exactcut.material_download.validate_downloaded_video', lambda p: None)
+    monkeypatch.setattr(cache, '_run_fetch', lambda *a: (_ for _ in ()).throw(cache.SourceNotFoundError('EP1')))
+    with pytest.raises(RuntimeError, match='符号链接'):
+        cache.ensure_english_with_fallback('101805', ['EP1'])
+    assert not (other / 'EP1.json').exists()

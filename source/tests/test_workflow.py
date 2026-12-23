@@ -270,7 +270,7 @@ def test_download_reports_current_episode_progress_and_resets_after_completion(w
     directory.mkdir(parents=True)
     video = directory / 'EP1.mp4'
 
-    def fake_ensure(drama_id, episodes, on_progress=None):
+    def fake_ensure(drama_id, episodes, on_progress=None, refresh_subtitles=False):
         assert drama_id == '101573'
         assert list(episodes) == ['EP1']
         video.write_bytes(b'x' * 2048)
@@ -278,7 +278,7 @@ def test_download_reports_current_episode_progress_and_resets_after_completion(w
         on_progress('EP1', 2_097_152, 4_194_304)
         return {'EP1': video}
 
-    monkeypatch.setattr(source_cache, 'ensure', fake_ensure)
+    monkeypatch.setattr(source_cache, 'ensure_english_with_fallback', fake_ensure)
     monkeypatch.setattr(source_cache, 'reused_episodes', lambda: [])
     calls = []
     real_update = w.update

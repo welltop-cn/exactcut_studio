@@ -1074,14 +1074,15 @@ def download(path, manifest, project):
     checkpoint(path, 'download')
     from .errors import ValidationError
     from .material_download import validate_downloaded_video as check_video
-    from .media import resolve_episode_subtitle, resolve_source_video, validate_manifest_sources
-    from .source_cache import ensure, ensure_clean, ensure_subtitles, reused_episodes
+    from .media import resolve_episode_subtitle, resolve_episode_video, resolve_source_video, validate_manifest_sources
+    from .source_cache import ensure_english_with_fallback, ensure_clean, ensure_subtitles, reused_episodes
     found = {}
     skipped = []
     missing = []
     for episode in plan['required']:
         try:
-            video = resolve_source_video(project, episode, language=language)
+            video = (resolve_source_video(project, episode, language=language) if clean
+                     else resolve_episode_video(project, episode))
             check_video(video)
         except (ValidationError, RuntimeError, OSError):
             missing.append(episode)
@@ -1120,7 +1121,8 @@ def download(path, manifest, project):
         if clean:
             found.update(ensure_clean(manifest.drama_id, missing, on_progress=report_download))
         else:
-            found.update(ensure(manifest.drama_id, missing, on_progress=report_download))
+            found.update(ensure_english_with_fallback(manifest.drama_id, missing, on_progress=report_download,
+                                                      refresh_subtitles=True))
         skipped.extend(reused_episodes())
     if clean:
         missing_srts = []
@@ -1166,16 +1168,19 @@ def _produce(batch_id, *, render_only=False, request_id=None):
         preparation_started = time.monotonic()
         checkpoint(path, 'source_check', request_id=request_id)
         required = download_plan(manifest)['required']
-        from .dialogue_subtitles import normalize_language, read_srt_file, uses_clean_source
-        from .media import resolve_episode_subtitle, resolve_source_video
+        from .dialogue_subtitles import normalize_language, read_srt_file
+        from .media import resolve_episode_source
         language = normalize_language(getattr(manifest, 'subtitle_language', 'en'))
-        clean = uses_clean_source(language)
         available = True
         try:
             for ep in required:
-                validate_downloaded_video(resolve_source_video(project, ep, language=language))
-                if clean:
-                    read_srt_file(resolve_episode_subtitle(project, ep, language=language), episode=ep)
+                resolved = resolve_episode_source(project, ep, language=language)
+                if language == 'en' and resolved.subtitle is not None and not render_only:
+                    available = False  # Refresh the fallback pair and recheck expired embedded misses.
+                    break
+                validate_downloaded_video(resolved.video)
+                if resolved.subtitle is not None:
+                    read_srt_file(resolved.subtitle, episode=ep)
         except (RuntimeError, OSError, ValueError) as exc:
             available = False
             update(path, message=str(exc), source_repair_needed=True)

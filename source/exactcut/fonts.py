@@ -223,6 +223,14 @@ def cjk_profile_for_language(language: str | None = None) -> str:
     return 'title_card'
 
 
+def dialogue_profile_for_language(language: str) -> str:
+    return {'ja': 'jp', 'ko': 'kr'}.get(language.strip().lower(), 'default')
+
+
+def text_profile(language: str, legacy: str = 'title_card') -> str:
+    return 'default' if str(language or 'en').strip().lower() in {'de', 'es', 'fr', 'it', 'pt'} else legacy
+
+
 def font_for_text(
     text: str,
     *,
@@ -270,6 +278,7 @@ def font_for_text(
         add('title_card')
         add('jp')
         add('kr')
+        add('default')
 
     if not _visible_chars(sample):
         return font_path(candidates[0])

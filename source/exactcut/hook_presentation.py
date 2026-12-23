@@ -86,17 +86,24 @@ def frame_schedule(project, timeline, visible_ms):
     return schedule,capped
 
 
-def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, height=1920, language='en'):
+def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, height=1920, language='en',
+                           resolved_map=None, subtitle_snapshots=None):
     protect_path(project)
     lang = normalize_language(language)
     schedule,capped=frame_schedule(project,timeline,visible_ms)
     frames=[];checked=[];missing=False
+    parsed = {}
     from .renderer import _make_card_png
     for index,(point,item,source_ms) in enumerate(schedule):
         output=work/f'placement-window-{index}.jpg'
         if item['type']=='episode':
-            try:video=resolve_source_video(project,item['episode'],language=lang)
-            except (ValueError,RuntimeError):missing=True;continue
+            episode = item['episode']
+            try:
+                video = (resolved_map[episode].video if resolved_map is not None
+                         else resolve_source_video(project, episode, language=lang))
+            except (KeyError, ValueError, RuntimeError):
+                missing = True
+                continue
             protect_path(video)
             run_checked(['ffmpeg','-y','-v','error','-ss',f'{source_ms/1000:.3f}','-i',str(video),
                          '-frames:v','1','-vf',f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},scale=360:640',
@@ -105,6 +112,19 @@ def sample_timeline_frames(project, timeline, work, visible_ms, *, width=1080, h
             _make_card_png(output,item['text'],width,height,language=lang)
             with Image.open(output) as image:image.resize((360,640)).convert('RGB').save(output,format='JPEG')
         if not output.exists():raise ValueError('Hook 抽样未读到画面，请检查原片')
+        if lang == 'en' and item['type'] == 'episode' and episode in (subtitle_snapshots or {}):
+            from .dialogue_subtitles import clip_cues, parse_srt_bytes, render_dialogue_overlay_png
+            if episode not in parsed:
+                parsed[episode] = parse_srt_bytes(subtitle_snapshots[episode], episode=episode)
+            cues = clip_cues(parsed[episode], item['start_ms'], item['end_ms'])
+            offset = source_ms - item['start_ms']
+            cue = next((c for c in cues if c.start_ms <= offset < c.end_ms), None)
+            if cue:
+                png = render_dialogue_overlay_png(cue.text, lang, width, height, work/'sample-dialogue.png', episode=episode)
+                with Image.open(output) as frame, Image.open(png) as overlay:
+                    composed = frame.convert('RGBA')
+                    composed.alpha_composite(overlay.resize(composed.size))
+                    composed.convert('RGB').save(output, format='JPEG')
         frames.append(output.read_bytes());checked.append(point)
     return frames,{'sampling_version':SAMPLING_VERSION,'visible_ms':visible_ms,'timestamps_ms':checked,
                    'sampling_capped':capped,'sources_missing':missing,
@@ -133,13 +153,13 @@ def request_regions(frames, model):
 
 
 def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_dir: Path,
-              *, language: str = 'en', height: int = 1920) -> dict:
+              *, language: str = 'en', height: int = 1920, has_dialogue_overlay: bool = False) -> dict:
     lang = normalize_language(language)
-    dialogue_zones = [dialogue_safe_zone_ratio(height)] if uses_clean_source(lang) else []
+    dialogue_zones = [dialogue_safe_zone_ratio(height)] if uses_clean_source(lang) or has_dialogue_overlay else []
     if options.position != 'auto':
         warning = ''
         if dialogue_zones and options.position == 'bottom':
-            warning = '底部 Hook 可能与日/韩对白字幕重叠，建议改用顶部或中部位置'
+            warning = '底部 Hook 可能与对白字幕重叠，建议改用顶部或中部位置'
         return {'position':options.position, 'y_ratio':POSITIONS[options.position], 'source':'manual', 'warning':warning}
     default = {'position':'top','y_ratio':POSITIONS['top'],'source':'safe_default','warning':''}
     if not frames:
@@ -177,13 +197,14 @@ def placement(frames: list[bytes], options: HookOptions, emphasis: dict, cache_d
 
 
 def presentation(text: str, emphasis: dict, options: HookOptions, frames: list[bytes], work: Path, cache_dir: Path,
-                 width=1080, height=1920, *, language='en'):
+                 width=1080, height=1920, *, language='en', has_dialogue_overlay=False):
     lang = normalize_language(language)
     profile=analyze_frame_image(Image.open(io.BytesIO(frames[0]))) if frames else {}
     decision=choose_hook_visual({'hook_text':text},profile,
         forced_style=None if options.style=='auto' else options.style,emphasis=emphasis,language=lang)
     apply_hook_typography(decision, options, language=lang, hook_text=text)
-    decision['placement']=placement(frames,options,emphasis,cache_dir,language=lang,height=height)
+    decision['placement']=placement(frames,options,emphasis,cache_dir,language=lang,height=height,
+                                    has_dialogue_overlay=has_dialogue_overlay)
     output=render_personalized_hook_png(text,work,decision,video_w=width,video_h=height)
     small_font = decision['layout']['font_size'] / width * 360 < 16
     decision['readability_warning'] = (

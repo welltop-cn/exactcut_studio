@@ -553,10 +553,6 @@ class OssStore:
             meta = bucket.head_object(key)
         except oss2.exceptions.NoSuchKey:
             return None
-        except oss2.exceptions.OssError as exc:
-            if getattr(exc, "status", None) == 404:
-                return None
-            raise
         return {
             "etag": str(getattr(meta, "etag", "") or "").strip('"'),
             "bytes": int(getattr(meta, "content_length", 0) or 0),
@@ -614,10 +610,6 @@ class OssStore:
                 return {"etag": etag, "bytes": len(data)}
             except oss2.exceptions.NoSuchKey:
                 return None
-            except oss2.exceptions.OssError as exc:
-                if getattr(exc, "status", None) == 404:
-                    return None
-                raise
             except (requests.exceptions.RequestException, oss2.exceptions.RequestError):
                 if attempt == 3:
                     raise
@@ -2444,6 +2436,11 @@ def episode_label(value: str) -> str:
     return f"EP{int(match.group(1))}"
 
 
+def _source_not_found(error: str) -> int:
+    print(json.dumps({"status": "error", "code": "source_not_found", "error": error}, ensure_ascii=False))
+    return 44
+
+
 def run_fetch_episode(args: argparse.Namespace) -> int:
     """Download one episode file to dest. Used by Exact Cut as drama_id episode dest."""
     drama_id = normalize_drama_id(args.drama_id)
@@ -2451,15 +2448,17 @@ def run_fetch_episode(args: argparse.Namespace) -> int:
     dest = Path(args.dest)
     hub = MaterialHub(dry_run=False)
     target_key = hub.target_key(drama_id, f"video/{label}.mp4")
-    if not hub.oss.exists(target_key):
+    if hub.oss.head_meta(target_key) is None:
         source_key = f"{SOURCE_PREFIX}/{drama_id}/{label}.mp4"
+        if hub.oss.head_meta(source_key, source=True) is None:
+            return _source_not_found(f"{label} 源片不存在")
         if not hub.oss.copy_source(source_key, target_key):
             raise HubError(f"{label} 源片不存在")
     hub.oss.download(target_key, dest)
     return 0
 
 
-_SUPPORTED_SUBTITLE_LOCALES = frozenset({"ja-JP", "ko-KR"})
+_SUPPORTED_SUBTITLE_LOCALES = frozenset({"en-US", "ja-JP", "ko-KR", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-PT"})
 
 
 def _normalize_locale(value: str) -> str:
@@ -2492,7 +2491,7 @@ def run_fetch_subtitle(args: argparse.Namespace) -> int:
     source_key = f"{SOURCE_PREFIX}/{drama_id}/subtitle/{locale}/{label}.srt"
     meta = hub.oss.download_small(source_key, dest, source=True)
     if meta is None:
-        raise HubError(f"{label} 缺少 {locale} 字幕文件")
+        return _source_not_found(f"{label} 缺少 {locale} 字幕文件")
     print(json.dumps({"status": "ok", "key": source_key, "etag": meta["etag"], "bytes": meta["bytes"]}))
     return 0
 
@@ -2506,7 +2505,7 @@ def run_head_subtitle(args: argparse.Namespace) -> int:
     source_key = f"{SOURCE_PREFIX}/{drama_id}/subtitle/{locale}/{label}.srt"
     meta = hub.oss.head_meta(source_key, source=True)
     if meta is None:
-        raise HubError(f"{label} 缺少 {locale} 字幕文件")
+        return _source_not_found(f"{label} 缺少 {locale} 字幕文件")
     print(json.dumps({"status": "ok", "key": source_key, "etag": meta["etag"], "bytes": meta["bytes"]}))
     return 0
 

@@ -12,7 +12,7 @@ from typing import Literal
 from PIL import Image, ImageDraw, ImageOps
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .fonts import font_for_text, font_path, load_font
+from .fonts import text_profile, font_for_text, font_path, load_font
 from .media import ffprobe, run_checked
 from .runtime import protect_path
 from .util import file_sha256
@@ -138,7 +138,7 @@ def draw_guide(image, text, *, language='en'):
     if str(language or 'en').strip().lower() == 'en':
         font_file = font_path('title_card')
     else:
-        font_file = font_for_text(text, language=language, default_profile='title_card', strict=True)
+        font_file = font_for_text(text, language=language, default_profile=text_profile(language), strict=True)
     max_width, max_height = int(image.width * .86), int(image.height * .32)
     for size in range(max(10, round(image.width * 64 / 1080)), 5, -1):
         font = load_font(font_file, size)

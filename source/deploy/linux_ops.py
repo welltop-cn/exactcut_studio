@@ -108,9 +108,13 @@ def initialize(root, profile, *, instance, backend_port, public_port, cpus, memo
 
 
 class Docker:
-    def subtitle_protocol(self, image):
+    def subtitle_protocol_version(self, image) -> int:
         item = json.loads(output('docker', 'image', 'inspect', image))[0]
-        return (item.get('Config', {}).get('Labels') or {}).get('io.exactcut.subtitle-protocol') == '1'
+        label = (item.get('Config', {}).get('Labels') or {}).get('io.exactcut.subtitle-protocol')
+        return int(label) if label in ('0', '1', '2') else 0
+
+    def subtitle_protocol(self, image):
+        return self.subtitle_protocol_version(image) >= 1
 
     def editor_protocol(self, image):
         item = json.loads(output('docker', 'image', 'inspect', image))[0]
@@ -327,34 +331,47 @@ def require_editor_compatibility(root, release, engine):
             raise RuntimeError('无法核实编辑数据兼容性，禁止旧镜像写入') from exc
 
 
+def _target_subtitle_protocol(engine, image):
+    version = getattr(engine, 'subtitle_protocol_version', None)
+    if version:
+        return version(image)
+    legacy = getattr(engine, 'subtitle_protocol', None)
+    return 1 if legacy and legacy(image) is True else 0
+
+
+def _required_subtitle_protocol(value):
+    if isinstance(value, list):
+        return max((_required_subtitle_protocol(item) for item in value), default=0)
+    if not isinstance(value, dict):
+        return 0
+    level = 0
+    for field in ('subtitle_language', 'language'):
+        lang = value.get(field)
+        if isinstance(lang, str) and lang.strip().lower() not in ('', 'en'):
+            level = max(level, 1 if lang.strip().lower() in ('ja', 'ko') else 2)
+    filename = value.get('output_filename')
+    suffix = re.search(r'_([a-z]{2})\.mp4$', filename, re.I) if isinstance(filename, str) else None
+    if suffix:
+        level = max(level, 1 if suffix[1].lower() in ('ja', 'ko') else 2)
+    return max(level, max((_required_subtitle_protocol(v) for v in value.values()), default=0))
+
+
 def require_subtitle_compatibility(root, release, engine):
-    """Old writers silently discard subtitle_language and reject _ja/_ko filenames despite shared schema 1."""
-    batches = root / 'data/.web-state/batches'
+    """Schema 1 writers support legacy English, then JA/KO (1), then European suffixes (2)."""
+    state = root / 'data/.web-state'
     paths = [p for name in ('draft.json', 'confirmed.json', 'media-state.json', 'source-prefetch.json')
-             for p in batches.glob('*/' + name)]
+             for p in (state / 'batches').glob('*/' + name)]
     paths.extend((root / 'data/projects').glob('*/requests/*/normalized.json'))
+    paths.extend((state / 'jobs').glob('*.json'))
     if not paths:
         return
-    inspect = getattr(engine, 'subtitle_protocol', None)
-    if inspect and inspect(release['image']) is True:
+    target = _target_subtitle_protocol(engine, release['image'])
+    if target >= 2:
         return
-    def requires_subtitle(value):
-        if isinstance(value, dict):
-            lang = value.get('subtitle_language')
-            if isinstance(lang, str) and lang.strip().lower() not in ('', 'en'):
-                return True
-            prefetch_lang = value.get('language')
-            if isinstance(prefetch_lang, str) and prefetch_lang.strip().lower() in ('ja', 'ko'):
-                return True
-            filename = value.get('output_filename')
-            if isinstance(filename, str) and re.search(r'_(?:ja|ko)\.mp4$', filename):
-                return True
-            return any(requires_subtitle(v) for v in value.values())
-        return isinstance(value, list) and any(requires_subtitle(v) for v in value)
     for path in paths:
         try:
-            if path.is_symlink() or requires_subtitle(read(path)):
-                raise RuntimeError('已有多语言字幕数据；目标镜像不支持多语言字幕协议，禁止旧镜像写入或回退')
+            if path.is_symlink() or _required_subtitle_protocol(read(path)) > target:
+                raise RuntimeError('已有多语言字幕数据；目标镜像不支持所需多语言字幕协议，禁止旧镜像写入或回退')
         except (OSError, ValueError, RecursionError) as exc:
             raise RuntimeError('无法核实多语言字幕数据兼容性，禁止旧镜像写入') from exc
 

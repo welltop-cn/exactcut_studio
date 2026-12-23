@@ -64,7 +64,7 @@ def test_cancelled_prefetch_wait_retries_as_skipped_without_downloads(console, m
     resumed.update(status='running', attempt=2, process_token=token,
                    input_fingerprint=stage_results.fingerprint(resumed, w.BATCHES, w.ROOT))
     web.save(resumed)
-    monkeypatch.setattr(source_cache, 'ensure', lambda *args, **kwargs: pytest.fail('cancelled episodes must not download'))
+    monkeypatch.setattr(source_cache, 'ensure_english_with_fallback', lambda *args, **kwargs: pytest.fail('cancelled episodes must not download'))
     assert stage_results.run_child(source_prefetch.run, job['batch_id'], job['id']) == 0
     web.finish_job(resumed, 0, scheduler=True)
     assert read_json(web.JOBS / (job['id'] + '.json'))['status'] == 'completed'
@@ -204,7 +204,7 @@ def test_confirmation_during_prefetch_wait_keeps_production_state(console, monke
     resumed.update(status='running', attempt=2, process_token=token,
                    input_fingerprint=stage_results.fingerprint(resumed, w.BATCHES, w.ROOT))
     web.save(resumed)
-    monkeypatch.setattr(source_cache, 'ensure', lambda *args, **kwargs: pytest.fail('confirmed production owns source preparation'))
+    monkeypatch.setattr(source_cache, 'ensure_english_with_fallback', lambda *args, **kwargs: pytest.fail('confirmed production owns source preparation'))
     assert stage_results.run_child(source_prefetch.run, job['batch_id'], job['id']) == 0
     web.finish_job(resumed, 0, scheduler=True)
     assert read_json(web.JOBS / (job['id'] + '.json'))['status'] == 'completed'

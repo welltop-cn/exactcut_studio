@@ -49,7 +49,7 @@ def source_duration(path, *, wait=True):
     return item[0].result() if item[0].done() else None
 
 
-def local_timeline(project, timeline, *, wait=True, language='en'):
+def local_timeline(project, timeline, *, wait=True, language='en', resolved_map=None):
     resolved, states, durations = [], [], {}
     for index, original in enumerate(timeline,1):
         item = dict(original);state={'source_status':'ready','error':''}
@@ -57,7 +57,12 @@ def local_timeline(project, timeline, *, wait=True, language='en'):
             episode=item['episode']
             try:
                 if episode not in durations:
-                    path=resolve_source_video(project,episode,language=language)
+                    if resolved_map is not None:
+                        if episode not in resolved_map:
+                            raise FileNotFoundError(episode)
+                        path = resolved_map[episode].video
+                    else:
+                        path = resolve_source_video(project, episode, language=language)
                     durations[episode]=source_duration(path,wait=wait)
                 end=durations[episode]
                 state['source_status']='checking' if end is None else 'ready'

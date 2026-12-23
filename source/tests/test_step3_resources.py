@@ -306,7 +306,7 @@ def test_safety_gemini_shots_complete_without_consuming_openai_budget(tmp_path, 
     budget=tmp_path/'.web-state/ai-rate.json';before=budget.read_bytes()
     monkeypatch.setattr(safety.time,'sleep',lambda *a:pytest.fail('Gemini must not wait for a local budget'))
     source=tmp_path/'source.mp4';source.write_bytes(b'fixture')
-    monkeypatch.setattr(safety,'resolve_episode_video',lambda *a:source);monkeypatch.setattr(safety,'_extract_frame',lambda *a:Image.new('RGB',(8,8)))
+    monkeypatch.setattr(safety,'resolve_source_video',lambda *a,**kw:source);monkeypatch.setattr(safety,'_extract_frame',lambda *a:Image.new('RGB',(8,8)))
     units=[dict(type='episode',episode='EP1',start_ms=i*1000,end_ms=(i+1)*1000,shot_id=f'shot-{i}') for i in range(2)]
     monkeypatch.setattr(safety,'_expand_episode_item',lambda *a:units)
     client=Mock();client.models.generate_content.return_value.text='{"decision":"pass","categories":[],"evidence_zh":"","confidence":1}'

@@ -64,7 +64,7 @@ def test_existing_renderer_includes_selected_frame_with_next_boundary(source):
     output = video.parent / 'cut.mp4'
     config = {'width': 96, 'height': 64, 'fps': '30000/1001', 'video_codec': 'libx264',
               'preset': 'ultrafast', 'crf': 0, 'audio_codec': 'aac', 'audio_rate': 48000, 'audio_channels': 2}
-    renderer._render_episode_unit(video, meta['times_ms'][31], meta['times_ms'][34], output, config)
+    renderer._encode_episode_unit(video, meta['times_ms'][31], meta['times_ms'][34], output, config)
     def raw(path, vf):
         return subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-vf', vf,
              '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'], check=True, capture_output=True).stdout

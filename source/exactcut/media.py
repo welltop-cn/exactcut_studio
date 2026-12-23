@@ -6,8 +6,9 @@ import subprocess
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .errors import MissingSourceError, ValidationError
 from .runtime import source_root
@@ -149,15 +150,35 @@ def _strict_shared_file(drama_id: str, rel_parts: tuple[str, ...], names: tuple[
     return None
 
 
-def resolve_source_video(project_dir: Path, episode: str, *, language: str) -> Path:
-    """Resolve episode video strictly according to subtitle_language policy.
+@dataclass(frozen=True)
+class ResolvedEpisodeSource:
+    video: Path
+    subtitle: Path | None
+    variant: Literal['embedded', 'clean']
 
-    For ja/ko, ONLY shared sources/<drama>/clean/EP*.mp4 is accepted — never falls back
-    to embedded-English originals or project-local directories.
-    """
+
+def resolve_episode_source(project_dir: Path, episode: str, *, language: str) -> ResolvedEpisodeSource:
+    from .dialogue_subtitles import normalize_language
+    lang = normalize_language(language)
+    if lang == 'en':
+        try:
+            return ResolvedEpisodeSource(resolve_episode_video(project_dir, episode), None, 'embedded')
+        except MissingSourceError:
+            pass
+    video = _clean_video(project_dir, episode)
+    subtitle = resolve_episode_subtitle(project_dir, episode, language=lang)
+    return ResolvedEpisodeSource(video, subtitle, 'clean')
+
+
+def resolve_source_video(project_dir: Path, episode: str, *, language: str = 'en') -> Path:
     from .dialogue_subtitles import uses_clean_source
-    if not uses_clean_source(language):
-        return resolve_episode_video(project_dir, episode)
+    if uses_clean_source(language):
+        # Video-only prefetch can finish before the localized SRT is present.
+        return _clean_video(project_dir, episode)
+    return resolve_episode_source(project_dir, episode, language=language).video
+
+
+def _clean_video(project_dir: Path, episode: str) -> Path:
     drama_id = _project_drama_id(project_dir)
     if drama_id:
         found = _strict_shared_file(drama_id, ("clean",), (episode, episode.upper()), ".mp4")
@@ -168,11 +189,9 @@ def resolve_source_video(project_dir: Path, episode: str, *, language: str) -> P
 
 def resolve_episode_subtitle(project_dir: Path, episode: str, *, language: str) -> Path:
     """Resolve the .srt subtitle file strictly from sources/<drama>/subtitles/<locale>/."""
-    from .dialogue_subtitles import SUBTITLE_LABELS, normalize_language, subtitle_locale
+    from .dialogue_subtitles import SUBTITLE_LABELS, normalize_language, srt_locale_for_language
     lang = normalize_language(language)
-    locale = subtitle_locale(lang)
-    if not locale:
-        raise ValidationError(f"语言 {lang} 不需要外挂字幕文件")
+    locale = srt_locale_for_language(lang)
     drama_id = _project_drama_id(project_dir)
     if drama_id:
         found = _strict_shared_file(drama_id, ("subtitles", locale), (episode, episode.upper()), ".srt")
@@ -240,7 +259,7 @@ def resolve_full_episodes(manifest: Any, project_dir: Path):
 
 
 def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any]:
-    from .dialogue_subtitles import clip_cues, read_srt_file, uses_clean_source, validate_cues_glyphs
+    from .dialogue_subtitles import clip_cues, read_srt_file, validate_cues_glyphs
     manifest = resolve_full_episodes(manifest, project_dir)
     language = getattr(manifest, 'subtitle_language', 'en')
     project_cfg = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
@@ -250,6 +269,7 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
     authorized = {str(item).upper() for item in project_cfg.get("authorized_episodes") or []}
     excluded = {str(item).upper() for item in project_cfg.get("excluded_episodes") or []}
     checked: dict[str, Any] = {}
+    resolved = {}
     cues_cache: dict[tuple[str, str], list[Any]] = {}
     for request in manifest.requests:
         req_lang = getattr(request, 'subtitle_language', language)
@@ -261,7 +281,10 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
                 raise ValidationError(f"{request.request_id} 使用了未授权剧集：{episode}")
             if episode in excluded and episode not in request.notes.upper():
                 raise ValidationError(f"{request.request_id} 使用排除剧集 {episode}，备注中没有明确授权")
-            source = resolve_source_video(project_dir, episode, language=req_lang)
+            cue_key = (episode, req_lang)
+            if cue_key not in resolved:
+                resolved[cue_key] = resolve_episode_source(project_dir, episode, language=req_lang)
+            source = resolved[cue_key].video
             if episode in checked:
                 length = checked[episode]['duration_ms']
             else:
@@ -273,10 +296,9 @@ def validate_manifest_sources(manifest: Any, project_dir: Path) -> dict[str, Any
                 raise ValidationError(f'{request.request_id} {episode} 片段起点超出实际素材时长')
             if int(item.end_ms or 0) > length + 50:
                 raise ValidationError(f"{request.request_id} {episode} 时间超过素材时长：{item.end_ms}>{length}")
-            if uses_clean_source(req_lang):
-                cue_key = (episode, req_lang)
+            if resolved[cue_key].subtitle is not None:
                 if cue_key not in cues_cache:
-                    srt_path = resolve_episode_subtitle(project_dir, episode, language=req_lang)
+                    srt_path = resolved[cue_key].subtitle
                     try:
                         cues_cache[cue_key] = read_srt_file(srt_path, episode=episode)
                     except ValueError as exc:

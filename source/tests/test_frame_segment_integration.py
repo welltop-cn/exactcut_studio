@@ -37,7 +37,7 @@ def test_hidden_picker_cached_frame_source_is_indexed_by_background_job(source, 
     monkeypatch.setattr(web,'JOBS',w.ROOT/'.web-state/jobs');web.JOBS.mkdir(exist_ok=True)
     monkeypatch.setattr(web,'WORK',queue.Queue())
     data=draft(frame_clip())
-    monkeypatch.setattr(source_cache,'ensure',lambda *a,**kw: (_ for _ in ()).throw(AssertionError('must not download cached source')))
+    monkeypatch.setattr(source_cache,'_run_fetch',lambda *a,**kw: (_ for _ in ()).throw(AssertionError('must not download cached source')))
     result=web.prefetch_sources(item['id'],{'draft':data},'admin')
     assert result['episodes'][0]['status']=='queued'
     job,_=web.WORK.get_nowait()

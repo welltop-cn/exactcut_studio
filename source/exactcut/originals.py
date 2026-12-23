@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import diagnostics as diag
+from .dialogue_subtitles import SRT_LOCALES, SUBTITLE_LOCALES, SUBTITLE_LABELS
 from .errors import ValidationError
 from .runtime import CODE_ROOT, data_root, environment, protect_path, require_material_fetch, source_root
 from .source_cache import check_drama, check_episode
@@ -699,8 +700,8 @@ def _local_clean_and_subtitles(drama_id: str) -> tuple[set[int], dict[str, set[i
     base = source_root()
     clean = _safe_dir_episodes(base, base / drama_id / 'clean', 'EP*.mp4', _episode_number)
     subs = {
-        'ja': _safe_dir_episodes(base, base / drama_id / 'subtitles' / 'ja-JP', 'EP*.srt', _srt_episode_number),
-        'ko': _safe_dir_episodes(base, base / drama_id / 'subtitles' / 'ko-KR', 'EP*.srt', _srt_episode_number),
+        code: _safe_dir_episodes(base, base / drama_id / 'subtitles' / locale, 'EP*.srt', _srt_episode_number)
+        for code, locale in SRT_LOCALES.items()
     }
     return clean, subs
 
@@ -714,9 +715,9 @@ SUBTITLE_LANG_REFRESH_MIN_INTERVAL = 5.0
 
 
 def subtitle_languages(drama_id: str, *, store=None, refresh: bool = False) -> dict:
-    """Return available subtitle languages (en/ja/ko) for a drama from OSS and/or local cache.
+    """Return available subtitle languages for a drama from OSS and/or local cache.
 
-    A localized language (ja/ko) is considered available ONLY when there is at least one
+    A localized language is considered available ONLY when there is at least one
     episode having BOTH clean video AND that language's SRT (non-empty episode intersection).
     """
     import copy
@@ -747,8 +748,9 @@ def subtitle_languages(drama_id: str, *, store=None, refresh: bool = False) -> d
         }
 
     if store is None and not fetch_enabled:
-        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
-        for code, label in (('ja', '日语'), ('ko', '韩语')):
+        languages = [{'code': 'en', 'label': SUBTITLE_LABELS['en'], 'available': True, 'reason': ''}]
+        for code in SUBTITLE_LOCALES:
+            label = SUBTITLE_LABELS[code]
             languages.append(_lang_entry(code, label, local_clean, local_subs[code], scope_prefix='本地'))
         return {
             'drama_id': drama_id,
@@ -777,10 +779,12 @@ def subtitle_languages(drama_id: str, *, store=None, refresh: bool = False) -> d
         clean_items = reader.keys('source', f'{SOURCE_ROOT}/{drama_id}/video/')
         oss_clean = {n for key, size in clean_items if size > 0 and (n := _episode_number(key)) is not None}
         clean_all = oss_clean | local_clean
-        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
-        for code, locale, label in (('ja', 'ja-JP', '日语'), ('ko', 'ko-KR', '韩语')):
-            sub_items = reader.keys('source', f'{SOURCE_ROOT}/{drama_id}/subtitle/{locale}/')
-            oss_subs = {n for key, size in sub_items if size > 0 and (n := _srt_episode_number(key)) is not None}
+        languages = [{'code': 'en', 'label': SUBTITLE_LABELS['en'], 'available': True, 'reason': ''}]
+        prefix = f'{SOURCE_ROOT}/{drama_id}/'
+        _, _, subtitles = _source_files(reader.keys('source', prefix + 'subtitle/'), prefix)
+        for code, locale in SUBTITLE_LOCALES.items():
+            label = SUBTITLE_LABELS[code]
+            oss_subs = set(subtitles.get(locale, {}))
             sub_all = oss_subs | local_subs[code]
             entry = _lang_entry(code, label, clean_all, sub_all, scope_prefix='该剧')
             entry['oss_paired_count'] = len(oss_clean & oss_subs)
@@ -802,8 +806,9 @@ def subtitle_languages(drama_id: str, *, store=None, refresh: bool = False) -> d
                 _SUBTITLE_LANG_CACHE[drama_id] = (now, copy.deepcopy(result))
         return result
     except OriginalsUnavailable as exc:
-        languages = [{'code': 'en', 'label': '英语', 'available': True, 'reason': ''}]
-        for code, label in (('ja', '日语'), ('ko', '韩语')):
+        languages = [{'code': 'en', 'label': SUBTITLE_LABELS['en'], 'available': True, 'reason': ''}]
+        for code in SUBTITLE_LOCALES:
+            label = SUBTITLE_LABELS[code]
             local_paired = local_clean & local_subs[code]
             local_ready = bool(local_paired)
             languages.append({

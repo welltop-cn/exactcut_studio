@@ -8,7 +8,7 @@ def test_prefetch_busy_episode_preserves_deferred_result_and_exit75(console, mon
     assert prefetch(console, draft_with('EP1'))[0] == 200
     job = jobs()[0]
     def busy(*a, **kw): raise stage_results.ResourceDeferred(1234567890, '正片锁忙')
-    monkeypatch.setattr(source_cache, 'ensure', busy)
+    monkeypatch.setattr(source_cache, 'ensure_english_with_fallback', busy)
     with pytest.raises(stage_results.ResourceDeferred): source_prefetch.run(job['batch_id'], job['id'])
     saved = read_json(source_prefetch.result_path(w.folder(job['batch_id']), job['id']))
     assert saved['status'] == 'waiting_resource' and saved['not_before'] == 1234567890

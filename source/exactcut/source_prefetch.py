@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 from . import source_cache, workflow
-from .dialogue_subtitles import normalize_language, read_srt_file, subtitle_locale, uses_clean_source
+from .dialogue_subtitles import normalize_language, read_srt_file, srt_locale_for_language, uses_clean_source
 from .intake import compile_clips, compile_composition, normalized_timeline, timing_explanation
 from .compiler import parse_segment_cell
 from .runtime import instance_marker, project_env_file
@@ -86,6 +86,16 @@ def result_path(path, job_id):
     return path / 'source-prefetch-results' / (job_id + '.json')
 
 
+def has_embedded(drama, episode):
+    from .media import resolve_episode_video
+    from .errors import MissingSourceError
+    try:
+        resolve_episode_video(workflow.ROOT / 'projects' / drama, episode)
+    except MissingSourceError:
+        return False
+    return True
+
+
 def _video_signature(drama, episode, *, language='en'):
     from .media import resolve_source_video
     try:
@@ -97,25 +107,20 @@ def _video_signature(drama, episode, *, language='en'):
 
 
 def signature(drama, episode, *, language='en'):
-    lang = normalize_language(language)
-    video_sig = _video_signature(drama, episode, language=lang)
-    if video_sig is None:
-        return None
-    if not uses_clean_source(lang):
-        return video_sig
-    from .media import resolve_episode_subtitle
+    from .media import resolve_episode_source
     try:
-        srt = resolve_episode_subtitle(workflow.ROOT / 'projects' / drama, episode, language=lang)
-        s = srt.stat()
+        resolved = resolve_episode_source(workflow.ROOT / 'projects' / drama, episode, language=language)
+        stat = resolved.video.stat()
+        video_sig = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+        if resolved.subtitle is None:
+            return video_sig
+        s = resolved.subtitle.stat()
         return [video_sig, [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]]
     except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _video_cached(drama, episode, *, language='en'):
-    lang = normalize_language(language)
-    root = source_cache.source_root() / drama
-    video = (root / 'clean' / (episode + '.mp4')) if uses_clean_source(lang) else (root / (episode + '.mp4'))
+def _video_cached(video):
     meta = source_cache._read_json(video.with_suffix('.json'))
     return bool(isinstance(meta, dict) and meta.get('complete') and video.is_file()
                 and not video.is_symlink() and video.stat().st_size > 0
@@ -123,9 +128,7 @@ def _video_cached(drama, episode, *, language='en'):
 
 
 def _subtitle_cached(drama, episode, language):
-    locale = subtitle_locale(language)
-    if not locale:
-        return True
+    locale = srt_locale_for_language(language)
     srt = source_cache.source_root() / drama / 'subtitles' / locale / (episode + '.srt')
     meta = source_cache._read_json(srt.with_suffix('.json'))
     if not (isinstance(meta, dict) and meta.get('complete') and srt.is_file()
@@ -140,11 +143,11 @@ def _subtitle_cached(drama, episode, language):
 
 def cached(drama, episode, *, language='en'):
     lang = normalize_language(language)
-    if not _video_cached(drama, episode, language=lang):
-        return False
-    if uses_clean_source(lang):
-        return _subtitle_cached(drama, episode, lang)
-    return True
+    root = source_cache.source_root() / drama
+    embedded = root / (episode + '.mp4')
+    if lang == 'en' and embedded.is_file() and not embedded.is_symlink():
+        return _video_cached(embedded)
+    return _video_cached(root / 'clean' / embedded.name) and _subtitle_cached(drama, episode, lang)
 
 
 def frame_index_ready(path, drama, episode, *, language='en'):
@@ -351,9 +354,9 @@ def run(batch_id, job_id):
                 if _video_signature(job['project'], episode, language=lang) is None:
                     source_cache.ensure_clean(job['project'], [episode], on_progress=progress)
                 source_cache.ensure_subtitles(job['project'], lang, [episode], refresh=True)
-            else:
-                if not needs_frames or _video_signature(job['project'], episode, language=lang) is None:
-                    source_cache.ensure(job['project'], [episode], on_progress=progress)
+            elif not needs_frames or not has_embedded(job['project'], episode):
+                source_cache.ensure_english_with_fallback(job['project'], [episode], on_progress=progress,
+                                                          refresh_subtitles=True)
             if needs_frames:
                 state.update(status='indexing', received_bytes=0, total_bytes=0)
                 store()

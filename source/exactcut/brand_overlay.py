@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
 from .errors import ValidationError
-from .fonts import font_for_text, font_path, load_font
+from .fonts import text_profile, font_for_text, font_path, load_font
 
 LOGOS = {'reelai': 'Reel.AI', 'loreker': 'Loreker'}
 ASSETS = Path(__file__).parent / 'assets' / 'brand'
@@ -129,7 +129,7 @@ def _title_lines(text: str, max_width: int, scale: float, *, language: str = 'en
     if str(language or 'en').strip().lower() == 'en':
         font_file = font_path('title_card')
     else:
-        font_file = font_for_text(text, language=language, default_profile='title_card', strict=True)
+        font_file = font_for_text(text, language=language, default_profile=text_profile(language), strict=True)
     font = load_font(font_file, size)
     lines: list[str] = []
     while size >= minimum:

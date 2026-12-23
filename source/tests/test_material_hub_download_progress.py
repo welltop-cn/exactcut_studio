@@ -1,6 +1,9 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
 def test_episode_download_reports_sdk_progress_and_cleans_sidecar(tmp_path, monkeypatch):
@@ -120,3 +123,50 @@ def test_development_oss_can_use_local_proxy_environment(tmp_path, monkeypatch):
         assert session.trust_env
         settings = session.merge_environment_settings('https://oss-us-west-1.aliyuncs.com', {}, None, None, None)
         assert settings['proxies']['https'] == 'http://127.0.0.1:7890'
+
+
+@pytest.fixture
+def material_hub(tmp_path, monkeypatch):
+    monkeypatch.setenv('EXACTCUT_ENV_FILE', str(tmp_path / 'empty.env'))
+    script = Path(__file__).resolve().parents[2] / 'integrations/drama-material-hub/scripts/material_hub.py'
+    spec = importlib.util.spec_from_file_location('material_hub', script)
+    material_hub = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(material_hub)
+    return material_hub
+
+
+def test_shared_subtitle_locales(material_hub):
+    from exactcut import dev_fetch, source_cache
+    from exactcut.dialogue_subtitles import SRT_LOCALES
+
+    assert material_hub._SUPPORTED_SUBTITLE_LOCALES == set(SRT_LOCALES.values())
+    assert dev_fetch._SUPPORTED_LOCALES == set(SRT_LOCALES.values())
+    for locale in SRT_LOCALES.values():
+        source_cache.check_variant(f'subtitles/{locale}')
+
+
+@pytest.mark.parametrize('failure,status', [('NoSuchKey', 404), ('NoSuchBucket', 404),
+                                            ('ServerError', 404), ('ServerError', 403), ('ServerError', 500)])
+def test_only_precise_oss_miss_signals_permanent_error(material_hub, monkeypatch, tmp_path, capsys, failure, status):
+    hub = material_hub
+    errors = hub.oss2.exceptions
+    calls = []
+
+    def fail(key):
+        calls.append(key)
+        cls = errors.NoSuchKey if key.startswith('assets/') else getattr(errors, failure)
+        raise cls(404 if key.startswith('assets/') else status, {}, b'', {})
+
+    store = hub.OssStore.__new__(hub.OssStore)
+    store.target = store.source = SimpleNamespace(head_object=fail, get_object=fail)
+    monkeypatch.setattr(hub.MaterialHub, 'oss', store)
+    args = SimpleNamespace(drama_id='101805', episode='EP1', dest=tmp_path / 'part', locale='en-US')
+    for fetch in (hub.run_fetch_episode, hub.run_fetch_subtitle):
+        if failure == 'NoSuchKey':
+            assert fetch(args) == 44
+            assert json.loads(capsys.readouterr().out)['code'] == 'source_not_found'
+        else:
+            with pytest.raises(getattr(errors, failure)):
+                fetch(args)
+    assert calls == ['assets/101805/video/EP1.mp4', 'tb/tbl5wK7ykMP9ZNKb/101805/EP1.mp4',
+                     'tb/tbl5wK7ykMP9ZNKb/101805/subtitle/en-US/EP1.srt']

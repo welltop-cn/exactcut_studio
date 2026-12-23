@@ -108,7 +108,7 @@ def test_model_omits_default_en_subtitle_language():
     assert req_ko.model_dump(mode="json")["subtitle_language"] == "ko"
 
     with pytest.raises(ValidationError):
-        _sample_request(language="fr")
+        _sample_request(language="nl")
 
 
 def test_material_versions_semantic_hash_stable_for_en():
@@ -347,16 +347,20 @@ def test_originals_subtitle_languages_probe(tmp_path, monkeypatch):
 
         def keys(self, role, prefix):
             assert role == "source"
+            calls.append(prefix)
             return self.mapping.get(prefix, [])
 
     prefix = f"{originals.SOURCE_ROOT}/101570"
+    calls = []
     store = FakeStore({
         f"{prefix}/video/": [(f"{prefix}/video/EP1.mp4", 1024), (f"{prefix}/video/EP2.mp4", 2048)],
-        f"{prefix}/subtitle/ja-JP/": [(f"{prefix}/subtitle/ja-JP/EP1.srt", 120)],
-        f"{prefix}/subtitle/ko-KR/": [],
+        f"{prefix}/subtitle/": [(f"{prefix}/subtitle/{locale}/EP1.srt", 120)
+                                 for locale in ("ja-JP", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-PT")],
     })
     res = originals.subtitle_languages("101570", store=store)
     by_code = {item["code"]: item for item in res["languages"]}
+    assert calls == [f"{prefix}/video/", f"{prefix}/subtitle/"]
+    assert all(by_code[lang]["available"] for lang in ("de", "es", "fr", "it", "pt"))
     assert by_code["en"]["available"] is True
     assert by_code["ja"]["available"] is True
     assert by_code["ja"]["subtitle_count"] == 1
@@ -365,8 +369,7 @@ def test_originals_subtitle_languages_probe(tmp_path, monkeypatch):
     # No clean video -> neither ja nor ko available even if SRT exists
     store_no_clean = FakeStore({
         f"{prefix}/video/": [],
-        f"{prefix}/subtitle/ja-JP/": [(f"{prefix}/subtitle/ja-JP/EP1.srt", 120)],
-        f"{prefix}/subtitle/ko-KR/": [(f"{prefix}/subtitle/ko-KR/EP1.srt", 120)],
+        f"{prefix}/subtitle/": [(f"{prefix}/subtitle/ja-JP/EP1.srt", 120), (f"{prefix}/subtitle/ko-KR/EP1.srt", 120)],
     })
     res2 = originals.subtitle_languages("101570", store=store_no_clean)
     by_code2 = {item["code"]: item for item in res2["languages"]}
@@ -470,9 +473,14 @@ def test_multilingual_text_layers_render_non_empty(tmp_path):
     [
         ("ja", "ja-JP", "彼女こそが本当の令嬢だった！", "衝撃の正体がついに判明", "翌日", "秘密の会議"),
         ("ko", "ko-KR", "그녀가 바로 진짜 후계자였다!", "충격적인 정체가 밝혀졌다", "다음 날", "비밀 회의"),
+        ("de", "de-DE", "ÄÖÜßẞ", "Grüße", "Übermorgen", "Schön"),
+        ("es", "es-ES", "¿Qué? ¡Mañana!", "¿Por qué?", "Mañana", "Señora"),
+        ("fr", "fr-FR", "Ça Œuvre Ÿ", "Été", "Après", "Cœur"),
+        ("it", "it-IT", "Com'è andata?", "Città", "Più tardi", "È vero"),
+        ("pt", "pt-PT", "ÃÕ Não!", "Coração", "Amanhã", "Então"),
     ],
 )
-def test_e2e_ffmpeg_render_ja_and_ko(tmp_path, monkeypatch, lang, locale, srt_line, hook_text, card_text, caption_text):
+def test_e2e_ffmpeg_render_localized(tmp_path, monkeypatch, lang, locale, srt_line, hook_text, card_text, caption_text):
     monkeypatch.setenv("EXACTCUT_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("EXACTCUT_SOURCE_ROOT", str(tmp_path / "sources"))
     monkeypatch.setattr(workflow, "ROOT", tmp_path)
@@ -614,6 +622,23 @@ def test_missing_clean_source_classified_as_missing_not_invalid(tmp_path, monkey
         assert states == [{"source_status": "missing", "error": ""}], f"Unexpected state for {lang}: {states}"
 
 
+@pytest.mark.parametrize("lang", ["en", "de", "es", "fr", "it", "pt"])
+def test_latin_dialogue_glyphs(tmp_path, monkeypatch, lang):
+    events = []
+    monkeypatch.setattr(dialogue_subtitles.diag, "event", lambda name, **kw: events.append((name, kw)))
+    text = "ÄÖÜßẞ¿¡ñÇŒŸÃÕ"
+    font = dialogue_subtitles.dialogue_font_path(lang)
+    assert Path(font).name == "DejaVuSans-Bold.ttf"
+    assert not fonts.missing_glyphs(font, text)
+    noisy = text + "❤️♪🔥‍🚀​"
+    dialogue_subtitles.validate_cues_glyphs([dialogue_subtitles.Cue(0, 500, noisy)], lang)
+    png = dialogue_subtitles.render_dialogue_overlay_png(noisy, lang, 1080, 1920, tmp_path / "a.png")
+    assert Image.open(png).getbbox()
+    assert ("dialogue.glyph_normalized", "warning") in [(name, kw["level"]) for name, kw in events]
+    with pytest.raises(errors.ValidationError, match="字形"):
+        dialogue_subtitles.validate_cues_glyphs([dialogue_subtitles.Cue(0, 500, "𐀀")], lang)
+
+
 def test_en_zero_regression_for_emoji_and_rare_symbols(tmp_path):
     """Oracle P1-1: English text layers must NOT fail on emoji/rare symbols."""
     text = "He lied 🔥"
@@ -724,8 +749,7 @@ def test_originals_probe_requires_clean_subtitle_intersection(tmp_path, monkeypa
     prefix = f"{originals.SOURCE_ROOT}/101570"
     store = FakeStore({
         f"{prefix}/video/": [(f"{prefix}/video/EP1.mp4", 1024)],
-        f"{prefix}/subtitle/ja-JP/": [(f"{prefix}/subtitle/ja-JP/EP2.srt", 120)],
-        f"{prefix}/subtitle/ko-KR/": [(f"{prefix}/subtitle/ko-KR/EP1.srt", 120)],
+        f"{prefix}/subtitle/": [(f"{prefix}/subtitle/ja-JP/EP2.srt", 120), (f"{prefix}/subtitle/ko-KR/EP1.srt", 120)],
     })
     res = originals.subtitle_languages("101570", store=store)
     by_code = {item["code"]: item for item in res["languages"]}
@@ -873,7 +897,7 @@ def test_parse_srt_without_blank_separator_between_cues():
 
 
 def test_language_scoped_sequence_allocation_and_fbbm_filename(tmp_path, monkeypatch):
-    """EN/JA/KO outputs have independent naming scopes; EN keeps legacy filename, JA/KO append _ja/_ko."""
+    """Each language gets an independent sequence; English keeps its historical name."""
     monkeypatch.setattr(workflow, "BATCHES", tmp_path / "batches")
     (tmp_path / "batches").mkdir(parents=True, exist_ok=True)
 
@@ -904,8 +928,15 @@ def test_language_scoped_sequence_allocation_and_fbbm_filename(tmp_path, monkeyp
     assert workflow.allocate_sequences(ja_draft_2, "batch_ja_2") is True
     assert ja_draft_2["rows"][0]["seq"] == "2"
 
-    # Verify intake.validate_draft generates legacy filename for EN and _ja/_ko for JA/KO
-    for lang, expected_suffix in [("en", "_#101692#.mp4"), ("ja", "_#101692#_ja.mp4"), ("ko", "_#101692#_ko.mp4")]:
+    for lang in ("de", "es", "fr", "it", "pt"):
+        draft = {**base_en, "subtitle_language": lang, "rows": [{"request_id": "R01", "seq": "1"}]}
+        assert not workflow.allocate_sequences(draft, f"batch_{lang}")
+        write_json_atomic(tmp_path / "batches" / f"batch_{lang}" / "draft.json", {"draft": draft})
+        assert workflow.allocate_sequences(draft, f"batch_{lang}_2")
+        assert draft["rows"][0]["seq"] == "2"
+
+    for lang in ("en", "ja", "ko", "de", "es", "fr", "it", "pt"):
+        expected_suffix = "_#101692#.mp4" if lang == "en" else f"_#101692#_{lang}.mp4"
         manifest, val_errors = intake.validate_draft({
             "drama_id": "101692",
             "business_date": "2026-11-27",
@@ -926,3 +957,140 @@ def test_language_scoped_sequence_allocation_and_fbbm_filename(tmp_path, monkeyp
 
 
 
+
+
+def test_english_resolution_and_clipped_validation(monkeypatch, tmp_path):
+    monkeypatch.setenv('EXACTCUT_SOURCE_ROOT', str(tmp_path / 'sources'))
+    monkeypatch.setattr(workflow, 'ROOT', tmp_path)
+    drama = '101805'
+    project = tmp_path / 'projects' / drama
+    write_json_atomic(project / 'project.json', {'project_id': drama})
+    root = tmp_path / 'sources' / drama
+    clean = root / 'clean/EP1.mp4'
+    clean.parent.mkdir(parents=True)
+    clean.write_bytes(b'clean')
+    with pytest.raises(errors.MissingSourceError):
+        media.resolve_source_video(project, 'EP1', language='en')
+    srt = root / 'subtitles/en-US/EP1.srt'
+    srt.parent.mkdir(parents=True)
+    srt.write_text('00:00:00,000 --> 00:00:01,000\nHi ❤️🔥\n\n00:00:02,500 --> 00:00:03,000\n𐀀')
+    manifest = BatchManifest(source_workbook='test.xlsx', drama_id=drama, drama_title='Test',
+                             business_date='20261127', author='Alice', requests=[_sample_request()])
+    monkeypatch.setattr(media, 'ffprobe', lambda p: {'streams': [{'codec_type': 'video'}], 'format': {'duration': '3'}})
+    assert media.validate_manifest_sources(manifest, project)['EP1']['source'] == str(clean)
+    assert media.resolve_episode_source(project, 'EP1', language='en').subtitle == srt
+    srt.write_text('00:00:00,000 --> 00:00:01,000\n𐀀')
+    with pytest.raises(errors.ValidationError, match='字形'):
+        media.validate_manifest_sources(manifest, project)
+    embedded = root / 'EP1.mp4'
+    embedded.write_bytes(b'embedded')
+    assert media.validate_manifest_sources(manifest, project)['EP1']['source'] == str(embedded)
+    assert media.resolve_episode_source(project, 'EP1', language='en').subtitle is None
+
+
+@pytest.mark.integration
+def test_mixed_english_single_snapshot_and_hook(tmp_path, monkeypatch):
+    import base64
+    import io
+    from exactcut import hook_preview
+    from exactcut.util import file_sha256, json_sha256
+
+    monkeypatch.setenv('EXACTCUT_DATA_ROOT', str(tmp_path))
+    monkeypatch.setenv('EXACTCUT_SOURCE_ROOT', str(tmp_path / 'sources'))
+    root = tmp_path / 'sources/101805'
+    project = tmp_path / 'projects/101805'
+    project.mkdir(parents=True)
+    _make_clean_mp4(root / 'clean/EP1.mp4', duration=1.1)
+    embedded = _make_clean_mp4(root / 'EP9.mp4', duration=1.1)
+    srt = root / 'subtitles/en-US/EP1.srt'
+    srt.parent.mkdir(parents=True)
+    srt.write_text('00:00:00,000 --> 00:00:01,000\nHello ❤️🔥')
+    (srt.parent / 'EP9.srt').write_text('00:00:00,000 --> 00:00:01,000\nNever draw this')
+    req = _sample_request(timeline=[TimelineItem(type='episode', episode=ep, start_ms=0, end_ms=1000)
+                                    for ep in ('EP1', 'EP9', 'EP1')])
+    timeline = [i.model_dump(mode='json') for i in req.timeline]
+    config = load_config()
+    output = tmp_path / 'mixed.mp4'
+    resolved = []
+    real_resolve = media.resolve_episode_source
+
+    def count(project, episode, **kw):
+        resolved.append(episode)
+        return real_resolve(project, episode, **kw)
+
+    def upload(stage, **details):
+        if stage == 'base_cache_check':
+            (root / 'EP1.mp4').write_bytes(b'invalid late upload')
+            srt.write_text('')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, 'resolve_episode_source', count)
+        renderer.render_request(project, req, timeline, output, config, progress=upload)
+    assert resolved == ['EP1', 'EP9']
+    for index, visible in enumerate([True, False, True]):
+        frame = _extract_frame(output, index + .5, tmp_path / f'{index}.png')
+        assert (_bright_pixels_in_band(frame, 1350, 1680) > 400) == visible
+    (root / 'EP1.mp4').unlink()
+    srt.write_text('00:00:00,000 --> 00:00:01,000\nHello!')
+    preview = _sample_request(timeline=req.timeline, hook_text='Preview', hook_options={'position': 'bottom', 'mode': 'none'})
+    resolved.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(media, 'resolve_episode_source', count)
+        result, doc, _ = hook_preview.compute(project, preview, tmp_path / 'preview')
+    assert resolved == ['EP1', 'EP9']
+    assert doc['sources_complete'] and '对白字幕' in result['decision']['placement']['warning']
+    image = Image.open(io.BytesIO(base64.b64decode(result['image'].split(',')[1]))).convert('RGB')
+    assert _bright_pixels_in_band(image, 500, 550) > 30
+    pure = _sample_request(timeline=[req.timeline[1]])
+    plan = renderer.render_request(project, pure, timeline[1:2], tmp_path / 'pure.mp4', config)
+    legacy = {'version': 3, 'timeline': renderer.cut_timeline(timeline[1:2]),
+              'sources': [{'episode': 'EP9', 'sha256': file_sha256(embedded)}],
+              'render': {k: v for k, v in config['render'].items() if not k.startswith('hook_')}}
+    assert plan['base_cache_key'] == json_sha256(legacy)
+
+
+def test_mixed_english_evidence_and_refresh(tmp_path, monkeypatch):
+    from exactcut import hook_preview
+    monkeypatch.setenv('EXACTCUT_DATA_ROOT', str(tmp_path))
+    monkeypatch.setenv('EXACTCUT_SOURCE_ROOT', str(tmp_path / 'sources'))
+    monkeypatch.setattr(workflow, 'ROOT', tmp_path)
+    root = tmp_path / 'sources/101805'
+    project = tmp_path / 'projects/101805'
+    clean, embedded, srt = root / 'clean/EP1.mp4', root / 'EP9.mp4', root / 'subtitles/en-US/EP1.srt'
+    for path, body in [(clean, b'clean'), (embedded, b'embedded'), (srt, b'00:00:00,000 --> 00:00:01,000\nHello')]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        write_json_atomic(path.with_suffix('.json'), {'complete': True, 'bytes': len(body)})
+    req = _sample_request(timeline=[TimelineItem(type='episode', episode=ep, start_ms=0, end_ms=1000)
+                                    for ep in ('EP1', 'EP9')])
+    manifest = BatchManifest(source_workbook='test.xlsx', drama_id='101805', drama_title='Test',
+                             business_date='20261127', author='Alice', requests=[req])
+    batches = tmp_path / '.web-state/batches'
+    job = {'phase': 'render', 'batch_id': 'batch', 'request_id': req.request_id}
+    write_json_atomic(batches / 'batch/confirmed.json', manifest.model_dump(mode='json'))
+    paths = {'clean:EP1': clean, 'srt:en-US:EP1': srt, 'EP9': embedded}
+    assert stage_results.source_paths(job, batches, tmp_path) == paths
+    rows = stage_results.artifacts({**job, 'phase': 'fetch'}, batches, tmp_path)
+    assert {Path(row['path']) for row in rows} == set(paths.values())
+    assert source_prefetch.cached('101805', 'EP1')
+
+    def signatures():
+        return [stage_results.fingerprint(job, batches, tmp_path), hook_preview.source_identity(project, req),
+                orchestrator._request_fingerprint(project, req, {}), source_prefetch.signature('101805', 'EP1')]
+
+    before = signatures()
+    srt.write_text('')
+    assert all(a != b for a, b in zip(before, signatures()))
+    (root / 'EP1.mp4').write_bytes(b'uploaded')
+    assert set(stage_results.source_paths(job, batches, tmp_path)) == {'EP1', 'EP9'}
+    before = signatures()
+    srt.write_text('invalid')
+    assert before == signatures()
+
+
+def test_legacy_embedded_request_fingerprint(monkeypatch):
+    monkeypatch.setattr(media, 'resolve_episode_video', lambda *a: Path('EP1.mp4'))
+    monkeypatch.setattr(orchestrator, '_cached_sha256', lambda *a: 'abcd')
+    # Captured at 0005677 with the same path, hash and serialized request.
+    expected = '280ce813cabf08aadd1593a4dcef24fba4ece5894b1d7b47a1d3b66c03da7796'
+    assert orchestrator._request_fingerprint(Path('101805'), _sample_request(), {}) == expected

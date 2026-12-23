@@ -27,5 +27,5 @@ def test_multilingual_filename_suffix_and_legacy_compatibility():
     assert validate_material_filename(ko_name)["lang"] == "ko"
     assert validate_material_filename(ja_name)["novel_id"] == "101692"
     with pytest.raises(ValidationError):
-        validate_material_filename("20261127_typezxraw_徐明飞_agent_1_#101692#_fr.mp4")
+        validate_material_filename("20261127_typezxraw_徐明飞_agent_1_#101692#_nl.mp4")
 

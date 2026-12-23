@@ -33,7 +33,7 @@ def test_switches_default_off_and_do_not_change_an_existing_fingerprint(tmp_path
     assert manifest.requests[0].brand_overlay == BrandOverlay()
     episode = tmp_path / 'EP1.mp4'
     episode.write_bytes(b'episode')
-    monkeypatch.setattr('exactcut.orchestrator.resolve_episode_video', lambda project, name: episode)
+    monkeypatch.setattr('exactcut.media.resolve_episode_video', lambda project, name: episode)
     monkeypatch.setattr('exactcut.orchestrator.file_sha256', lambda path: 'abc')
     request = manifest.requests[0]
     plain = _request_fingerprint(tmp_path, request, {'render': {'width': 1080}})
@@ -67,7 +67,7 @@ def test_title_and_logo_switches_are_independent(tmp_path):
 def test_enabled_brand_changes_the_fingerprint(tmp_path, monkeypatch):
     episode = tmp_path / 'EP1.mp4'
     episode.write_bytes(b'episode')
-    monkeypatch.setattr('exactcut.orchestrator.resolve_episode_video', lambda project, name: episode)
+    monkeypatch.setattr('exactcut.media.resolve_episode_video', lambda project, name: episode)
     monkeypatch.setattr('exactcut.orchestrator.file_sha256', lambda path: 'abc')
     base, _ = validate_draft(draft(), '')
     marked = draft()

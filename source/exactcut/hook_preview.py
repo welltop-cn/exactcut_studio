@@ -7,7 +7,7 @@ from PIL import Image
 from .errors import ValidationError
 from .hook_options import approved_emphasis, hook_duration
 from .hook_presentation import presentation, sample_timeline_frames, preview_identity, shot_index_identity
-from .renderer import source_fingerprints
+from .renderer import resolve_render_sources, source_fingerprints
 from .util import json_sha256, load_config
 from . import diagnostics as diag
 
@@ -29,23 +29,23 @@ def compute(project: Path, request, work: Path):
         emphasis = approved_emphasis(request.hook_text,request.hook_options,cache/'hook-emphasis')
     timeline = [item.model_dump(mode='json') for item in request.timeline]
     config = load_config()['render']
-    frames, sources, missing = [], [], False
-    try:
-        sources = source_fingerprints(project,timeline,language=language)
-    except ValidationError:
-        missing = True
+    resolved_map, snapshots = resolve_render_sources(project, timeline, language, allow_missing=True)
+    sources = source_fingerprints(project, timeline, language=language, resolved_map=resolved_map,
+                                  subtitle_snapshots=snapshots)
     from .timing_review import local_timeline
-    timeline,states=local_timeline(project,timeline,language=language)
+    timeline,states=local_timeline(project,timeline,language=language,resolved_map=resolved_map)
     if any(s['error'] for s in states):raise ValidationError('；'.join(s['error'] for s in states if s['error']))
-    missing=missing or any(s['source_status']!='ready' for s in states)
+    missing=any(s['source_status']!='ready' for s in states)
     total = None if any(i['type']=='episode' and i['end_ms'] is None for i in timeline) else sum(
         i['end_ms']-i['start_ms'] if i['type']=='episode' else i['duration_ms'] for i in timeline)
     visible=hook_duration(request.hook_text,request.hook_options,total)
     with diag.span('hook_preview.sampling', visible_ms=visible):
-        frames,coverage=sample_timeline_frames(project,timeline,work,visible,width=config['width'],height=config['height'],language=language)
+        frames,coverage=sample_timeline_frames(project,timeline,work,visible,width=config['width'],height=config['height'],language=language,
+                                               resolved_map=resolved_map, subtitle_snapshots=snapshots)
     with diag.span('hook_preview.presentation', frame_count=len(frames), position=request.hook_options.position):
         overlay, decision = presentation(request.hook_text,emphasis,request.hook_options,frames,work,
-                                        cache/'hook-placement',config['width'],config['height'],language=language)
+                                        cache/'hook-placement',config['width'],config['height'],language=language,
+                                        has_dialogue_overlay=bool(snapshots))
     from .brand_overlay import render as render_brand, active as brand_active
     brand_png, floor = (None, 0)
     if brand_active(getattr(request, 'brand_overlay', None)):
@@ -93,7 +93,7 @@ def request_fingerprint(request):
 def source_identity(project,request):
     """Cheap receipt invalidation; compute still hashes sources and validates placement caches."""
     from .dialogue_subtitles import normalize_language, uses_clean_source
-    from .media import resolve_episode_subtitle, resolve_source_video
+    from .media import resolve_episode_source
     from .runtime import protect_path
     language = normalize_language(getattr(request, 'subtitle_language', 'en'))
     clean = uses_clean_source(language)
@@ -105,13 +105,14 @@ def source_identity(project,request):
         except FileNotFoundError:return None
     sources=[]
     for episode in sorted({item.episode for item in request.timeline if item.type=='episode'}):
-        try:source=identity(resolve_source_video(project,episode,language=language))
-        except ValidationError:source=None
+        try:
+            resolved = resolve_episode_source(project, episode, language=language)
+        except ValidationError:
+            resolved = None
+        source = identity(resolved.video) if resolved else None
         entry = [episode,source,identity(project/'data/episodes'/f'{episode}.video.json')]
-        if clean:
-            try:subtitle=identity(resolve_episode_subtitle(project,episode,language=language))
-            except ValidationError:subtitle=None
-            entry.append(subtitle)
+        if clean or (resolved and resolved.subtitle):
+            entry.append(identity(resolved.subtitle) if resolved else None)
         sources.append(entry)
     return json_sha256(sources)
 

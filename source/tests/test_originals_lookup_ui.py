@@ -123,7 +123,9 @@ def test_clean_availability_and_video_only_hint(page):
     page.locator('#closeOriginals').click()
     page.evaluate("current.draft.rows[0].clips=[{...blankClip(),episode:'1'}]")
     open_clean_catalog(page, (), embedded=False)
-    assert not page.locator('#originalsLookup.missing').count()
+    assert page.locator('#originalsLookup.missing').count() == 1
+    assert '有 2 集原片（EP1–EP2）' in page.locator('#originalsStatus').inner_text()
+    assert 'EP1 缺少英语字幕' in page.locator('#originalsStatus').inner_text()
     assert '该剧暂无多语言 SRT，仅下载无字幕视频' in page.locator('#originalsBox').inner_text()
 
 
@@ -307,3 +309,36 @@ def test_invalid_stored_language_list_defaults_to_all_and_can_be_updated(page):
     page.get_by_label('内嵌字幕视频').check()
     page.get_by_label('无字幕视频+SRT').check()
     assert not page.get_by_label('英语').is_checked()
+
+
+def test_union_counts_and_language_specific_missing_episodes(page):
+    page.locator('#meta-drama_id').fill('101805')
+    page.evaluate("""() => {
+        clearTimeout(subtitleLangTimer);
+        subtitleLangLookup={batchId:current.id,drama:'101805',status:'ready',languages:{de:{available:true}}};
+        current.draft.rows[0].clips=['1','9'].map(episode=>({...blankClip(),episode}));
+        paintSubtitleLanguages();
+    }""")
+    pending_lookup(page)
+    rows = [{'episode': f'EP{i}', 'bytes': 3} for i in range(1, 31)]
+    page.evaluate('data=>lookups[0].resolve(data)', {
+        'drama_id': '101805', 'episodes': rows[8:21], 'clean': {'episodes': rows},
+        'subtitles': [{'locale': 'en-US', 'episodes': ['EP1'], 'count': 1},
+                      {'locale': 'de-DE', 'episodes': ['EP9'], 'count': 1}],
+    })
+    page.wait_for_function("originalsLookup.status==='ready'")
+    status = page.locator('#originalsStatus')
+    assert status.inner_text() == '有 30 集原片（EP1–EP30）'
+    select = page.locator('#meta-subtitle_language')
+    assert select.locator('option').count() == 8
+    select.select_option('de')
+    assert page.evaluate('missingDraftEpisodes()') == ['EP1']
+    assert 'EP1 缺少德语字幕' in status.inner_text()
+    select.select_option('en')
+    page.evaluate("current.draft.rows[0].clips[0].episode='2';changed()")
+    assert 'EP2 缺少英语字幕' in status.inner_text()
+    page.locator('#originalsOpen').click()
+    assert page.get_by_label('内嵌字幕视频（13 集）').is_checked()
+    assert page.locator('[data-original-pick]').count() == 13
+    page.get_by_label('无字幕视频+SRT（30 集）').check()
+    assert page.locator('[data-original-pick]').count() == 30

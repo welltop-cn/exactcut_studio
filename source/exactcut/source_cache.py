@@ -17,8 +17,8 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from .dialogue_subtitles import normalize_language, read_srt_file, subtitle_locale, uses_clean_source
-from .runtime import data_root, source_root
+from .dialogue_subtitles import SRT_LOCALES, normalize_language, read_srt_file, subtitle_locale, uses_clean_source
+from .runtime import data_root, environment, source_root
 from .storage import GIB, require_space, policy
 from .util import file_sha256, now_iso, write_json_atomic
 from . import diagnostics as diag
@@ -48,7 +48,7 @@ def check_episode(episode: str) -> None:
 def check_variant(variant: str) -> str:
     if variant in {'embedded', 'clean'}:
         return variant
-    if re.fullmatch(r'subtitles/(?:ja-JP|ko-KR)', variant or ''):
+    if (variant or '').startswith('subtitles/') and variant.removeprefix('subtitles/') in SRT_LOCALES.values():
         return variant
     raise RuntimeError(f'无效物料类型：{variant}')
 
@@ -128,7 +128,7 @@ def _cache_key(path: Path) -> tuple[str, str, str] | None:
         return parts[0], 'embedded', Path(parts[1]).stem
     if len(parts) == 3 and parts[1] == 'clean' and parts[2].endswith('.mp4'):
         return parts[0], 'clean', Path(parts[2]).stem
-    if len(parts) == 4 and parts[1] == 'subtitles' and parts[2] in {'ja-JP', 'ko-KR'} and parts[3].endswith('.srt'):
+    if len(parts) == 4 and parts[1] == 'subtitles' and parts[2] in SRT_LOCALES.values() and parts[3].endswith('.srt'):
         return parts[0], f'subtitles/{parts[2]}', Path(parts[3]).stem
     return None
 
@@ -269,6 +269,24 @@ def _head_subtitle_argv() -> list[str] | None:
     return None
 
 
+class SourceNotFoundError(RuntimeError):
+    """The provider confirmed that this specific remote object is missing."""
+
+
+class EmbeddedSourceMissingError(SourceNotFoundError):
+    pass
+
+
+def _source_not_found(code: int, output: str) -> bool:
+    if code != 44:
+        return False
+    try:
+        payload = json.loads(output.rstrip().split('\n')[-1])
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get('code') == 'source_not_found'
+
+
 def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_progress=None, *, variant: str = 'embedded') -> None:
     from .runtime import require_material_fetch
     part = dest.with_name(dest.name + '.part')
@@ -298,6 +316,9 @@ def _run_fetch(argv: list[str], drama_id: str, episode: str, dest: Path, on_prog
         code = _wait_fetch(process, part, episode, on_progress)
         reader.join(timeout=1)
         if code != 0:
+            if _source_not_found(code, ''.join(tail)):
+                error = EmbeddedSourceMissingError if variant == 'embedded' else SourceNotFoundError
+                raise error(f'{episode} 原片不存在')
             diag.event('source.fetch_failed', level='error', drama_id=drama_id, variant=variant, episode=episode,
                        exit_code=code, provider_error=''.join(tail)[-1800:])
             raise RuntimeError(f'物料命令失败：{episode}')
@@ -386,6 +407,8 @@ def _run_fetch_subtitle(argv: list[str], drama_id: str, locale: str, episode: st
             timeout=120,
         )
         if result.returncode != 0:
+            if _source_not_found(result.returncode, result.stdout or ''):
+                raise SourceNotFoundError(f'缺少字幕文件：{episode}（{locale}）')
             diag.event('source.subtitle_fetch_failed', level='error', drama_id=drama_id, locale=locale,
                        episode=episode, exit_code=result.returncode, provider_error=(result.stdout or '')[-1800:])
             raise RuntimeError(f'缺少字幕文件：{episode}（{locale}）')
@@ -539,6 +562,80 @@ def ensure(drama_id: str, episodes, on_progress=None) -> dict[str, Path]:
     return found
 
 
+def _record_embedded_miss(drama: str, episode: str, clean: Path) -> None:
+    with episode_lock(drama, episode, blocking=False, variant='clean'):
+        path = clean.with_suffix('.json')
+        meta = _read_json(path)
+        write_json_atomic(path, {**(meta if isinstance(meta, dict) else {}), 'embedded_checked_at': time.time()})
+
+
+def embedded_recheck_due(drama: str, episode: str) -> bool:
+    if not _fetch_argv() or environment() not in {'development', 'production'}:
+        return False
+    clean = _resource_path(drama, 'clean', episode)
+    meta = _read_json(clean.with_suffix('.json'))
+    checked = meta.get('embedded_checked_at') if isinstance(meta, dict) else None
+    return not isinstance(checked, (int, float)) or time.time() - checked >= 24 * 3600
+
+
+def _ensure_english_episode(drama: str, ep: str, on_progress, refresh: bool) -> tuple[Path, bool]:
+    embedded = _resource_path(drama, 'embedded', ep)
+    if _usable(embedded):
+        return embedded, True
+    locale = SRT_LOCALES['en']
+    clean = _resource_path(drama, 'clean', ep)
+    subtitle = _resource_path(drama, f'subtitles/{locale}', ep)
+    root = source_root()
+    if not _no_symlink_under(root, clean) or not _no_symlink_under(root, subtitle):
+        raise RuntimeError(f'{ep} 回退缓存禁止使用符号链接')
+    clean_hit = _usable(clean)
+    cached = clean_hit and _usable_subtitle(subtitle, episode=ep)
+    if cached:
+        if embedded_recheck_due(drama, ep):
+            try:
+                return _ensure_one(drama, ep, on_progress, variant='embedded')
+            except SourceNotFoundError:
+                _record_embedded_miss(drama, ep, clean)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                diag.event('source.embedded_recheck_failed', level='warning', drama_id=drama, episode=ep, error=exc)
+        if not refresh:
+            return clean, True
+    else:
+        try:
+            return _ensure_one(drama, ep, on_progress, variant='embedded')
+        except SourceNotFoundError:
+            pass
+
+    # Finish and unlock each resource before acquiring the next variant's lock.
+    try:
+        _ensure_one_subtitle(drama, locale, ep, refresh=refresh)
+    except SourceNotFoundError as exc:
+        raise SourceNotFoundError(f'{ep} 缺少带英字原片，且无可用的英文字幕（{locale}）') from exc
+    if cached:
+        return clean, True
+    if not clean_hit:
+        clean, clean_hit = _ensure_one(drama, ep, on_progress, variant='clean')
+    _record_embedded_miss(drama, ep, clean)
+    diag.event('source.english_fallback', drama_id=drama, episode=ep)
+    return clean, clean_hit
+
+
+def ensure_english_with_fallback(drama_id: str, episodes, on_progress=None, refresh_subtitles=False) -> dict[str, Path]:
+    check_drama(drama_id)
+    ordered = dict.fromkeys(episodes)
+    for episode in ordered:
+        check_episode(episode)
+    found = {}
+    reused = []
+    for episode in sorted(ordered, key=lambda ep: int(ep[2:])):
+        path, hit = _ensure_english_episode(drama_id, episode, on_progress, refresh_subtitles)
+        found[episode] = path
+        if hit:
+            reused.append(episode)
+    _REUSED.set(tuple(reused))
+    return found
+
+
 def ensure_clean(drama_id: str, episodes, on_progress=None) -> dict[str, Path]:
     check_drama(drama_id)
     found: dict[str, Path] = {}
@@ -588,7 +685,7 @@ def _variants_for_language(language) -> tuple[str, ...]:
     if uses_clean_source(lang):
         locale = subtitle_locale(lang)
         return ('clean', f'subtitles/{locale}')
-    return ('embedded',)
+    return ('embedded', 'clean', f"subtitles/{SRT_LOCALES['en']}")
 
 
 def _add_resource(keep: set[tuple[str, str, str]], drama: str, episode: str, language) -> None:

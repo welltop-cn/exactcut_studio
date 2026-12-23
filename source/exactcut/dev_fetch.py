@@ -5,12 +5,13 @@ import os
 import sys
 from pathlib import Path
 
+from .dialogue_subtitles import SRT_LOCALES
 from .runtime import environment, require_material_fetch
 from .source_cache import check_drama, check_episode, hub_script
 from .util import load_env_file
 
 _SOURCE_PREFIX = 'tb/tbl5wK7ykMP9ZNKb'
-_SUPPORTED_LOCALES = frozenset({'ja-JP', 'ko-KR'})
+_SUPPORTED_LOCALES = frozenset(SRT_LOCALES.values())
 
 
 def _load_store():
@@ -19,6 +20,11 @@ def _load_store():
     hub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hub)
     return hub.OssStore()
+
+
+def _source_not_found(error):
+    print(json.dumps({'status': 'error', 'code': 'source_not_found', 'error': error}, ensure_ascii=False))
+    raise SystemExit(44)
 
 
 def main():
@@ -46,7 +52,7 @@ def main():
         key = f'{_SOURCE_PREFIX}/{drama}/subtitle/{locale}/{episode}.srt'
         meta = store.download_small(key, Path(destination), source=True)
         if meta is None:
-            raise RuntimeError(f'{drama}/{episode} 缺少 {locale} 字幕文件')
+            _source_not_found(f'{drama}/{episode} 缺少 {locale} 字幕文件')
         print(json.dumps({'status': 'ok', 'key': key, 'etag': meta['etag'], 'bytes': meta['bytes']}))
         return
     if args and args[0] == 'head-subtitle':
@@ -59,7 +65,7 @@ def main():
         key = f'{_SOURCE_PREFIX}/{drama}/subtitle/{locale}/{episode}.srt'
         meta = store.head_meta(key, source=True)
         if meta is None:
-            raise RuntimeError(f'{drama}/{episode} 缺少 {locale} 字幕文件')
+            _source_not_found(f'{drama}/{episode} 缺少 {locale} 字幕文件')
         print(json.dumps({'status': 'ok', 'key': key, 'etag': meta['etag'], 'bytes': meta['bytes']}))
         return
     drama, episode, destination = args
@@ -67,8 +73,12 @@ def main():
     check_episode(episode)
     store = _load_store()
     key = f'assets/{drama}/video/{episode}.mp4'
-    if not store.exists(key):
-        raise RuntimeError(f'{drama}/{episode} 正片在素材库中不存在；本地下载不会触发远端同步')
+    if store.head_meta(key) is None:
+        key = f'{_SOURCE_PREFIX}/{drama}/{episode}.mp4'
+        if store.head_meta(key, source=True) is None:
+            _source_not_found(f'{drama}/{episode} 正片不存在')
+        store.download(key, Path(destination), source=True)
+        return
     store.download(key, Path(destination))
 
 

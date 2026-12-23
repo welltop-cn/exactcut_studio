@@ -256,7 +256,7 @@ def batch_response(batch_id, job=None):
 
 
 def prefetch_sources(batch_id, data, actor):
-    from . import source_prefetch
+    from . import source_cache, source_prefetch
     from .dialogue_subtitles import normalize_language
     from .runtime import require_material_fetch
     path = workflow.folder(batch_id)
@@ -282,7 +282,10 @@ def prefetch_sources(batch_id, data, actor):
                 and job.get('action') == 'prefetch' and (not job.get('instance') or batch_control.belongs(job))]
         result = source_prefetch.status(path, drama, episodes, jobs, manifest, language=language)
         missing = [e['episode'] for e in result['episodes'] if e['status'] == 'waiting'
-                   or (e['status'] == 'failed' and data.get('retry') is True)]
+                   or (e['status'] == 'failed' and data.get('retry') is True)
+                   or (language == 'en' and e['status'] == 'ready'
+                       and not source_prefetch.has_embedded(drama, e['episode'])
+                       and source_cache.embedded_recheck_due(drama, e['episode']))]
         covered = {episode for job in jobs
                    if job.get('project') == drama and source_prefetch._job_language(job) == language
                    and batch_control.belongs(job)

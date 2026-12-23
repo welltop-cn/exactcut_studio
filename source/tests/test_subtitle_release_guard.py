@@ -1,4 +1,7 @@
 """Multilingual (ja/ko) state must not be handed back to a pre-subtitle image."""
+import json
+from pathlib import Path
+
 import pytest
 from test_linux_release import ops, initialize, release, Engine
 
@@ -63,3 +66,37 @@ def test_failed_health_cannot_restore_old_image_after_multilingual_state(ops, tm
         ops.transition(tmp_path, 'new', engine=engine, timeout=0)
     assert ('apply', 'old') not in engine.calls
     assert (tmp_path / 'data/.web-state/maintenance.json').exists()
+
+
+@pytest.mark.parametrize('relpath,record', [
+    ('.web-state/batches/a/draft.json', {'draft': {'subtitle_language': 'de'}}),
+    ('.web-state/batches/a/confirmed.json', {'requests': [{'subtitle_language': 'es'}]}),
+    ('.web-state/batches/a/media-state.json', {'versions': [{'output_filename': 'x_fr.mp4'}]}),
+    ('.web-state/batches/a/source-prefetch.json', {'language': 'it'}),
+    ('projects/101805/requests/x/normalized.json', {'subtitle_language': 'pt'}),
+    ('.web-state/jobs/test.json', {'language': 'de'}),
+    ('.web-state/jobs/test.json', {'output_filename': 'x_nl.mp4'}),
+])
+def test_european_state_requires_protocol_two(ops, tmp_path, relpath, record):
+    ops.write(tmp_path / 'data' / relpath, record)
+    engine = Engine()
+    engine.subtitle_protocol = lambda image: True
+    for version in (0, 1, 2):
+        engine.subtitle_protocol_version = lambda image: version
+        if version < 2:
+            with pytest.raises(RuntimeError, match='多语言字幕协议'):
+                ops.require_subtitle_compatibility(tmp_path, {'image': 'old'}, engine)
+        else:
+            ops.require_subtitle_compatibility(tmp_path, {'image': 'new'}, engine)
+
+
+def test_runtime_only_upgrades_subtitle_label(ops, monkeypatch):
+    base, runtime = (Path(__file__).parents[1] / 'Dockerfile').read_text().split('FROM runtime-base AS runtime')
+    assert 'LABEL io.exactcut.subtitle-protocol="1"' in base
+    assert 'LABEL io.exactcut.subtitle-protocol="2"' in runtime
+    docker = ops.Docker()
+    for label, expected in [(None, 0), ('0', 0), ('1', 1), ('2', 2), ('bad', 0)]:
+        result = [{'Config': {'Labels': {'io.exactcut.subtitle-protocol': label}}}]
+        monkeypatch.setattr(ops, 'output', lambda *a: json.dumps(result))
+        assert docker.subtitle_protocol_version('image') == expected
+        assert docker.subtitle_protocol('image') == (expected >= 1)

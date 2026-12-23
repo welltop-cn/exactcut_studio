@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import html
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,16 +18,16 @@ from . import diagnostics as diag
 from . import fonts
 from .errors import ValidationError
 
-SubtitleLanguage = Literal['en', 'ja', 'ko']
-SUBTITLE_LANGUAGES: tuple[str, ...] = ('en', 'ja', 'ko')
-SUBTITLE_LOCALES: dict[str, str] = {
-    'ja': 'ja-JP',
-    'ko': 'ko-KR',
+SubtitleLanguage = Literal['en', 'ja', 'ko', 'de', 'es', 'fr', 'it', 'pt']
+SUBTITLE_LANGUAGES: tuple[str, ...] = ('en', 'ja', 'ko', 'de', 'es', 'fr', 'it', 'pt')
+SRT_LOCALES: dict[str, str] = {
+    'en': 'en-US', 'ja': 'ja-JP', 'ko': 'ko-KR', 'de': 'de-DE',
+    'es': 'es-ES', 'fr': 'fr-FR', 'it': 'it-IT', 'pt': 'pt-PT',
 }
+SUBTITLE_LOCALES: dict[str, str] = {k: v for k, v in SRT_LOCALES.items() if k != 'en'}
 SUBTITLE_LABELS: dict[str, str] = {
-    'en': '英语',
-    'ja': '日语',
-    'ko': '韩语',
+    'en': '英语', 'ja': '日语', 'ko': '韩语', 'de': '德语',
+    'es': '西语', 'fr': '法语', 'it': '意语', 'pt': '葡语',
 }
 
 # Bump this whenever dialogue wrapping, rendering style, overlap merging, or timing rules change
@@ -83,7 +84,7 @@ def normalize_language(value: Any) -> str:
     if not text:
         return 'en'
     if text not in SUBTITLE_LANGUAGES:
-        raise ValueError(f'不支持的字幕语言：{value}（仅支持 en / ja / ko）')
+        raise ValueError(f'不支持的字幕语言：{value}（仅支持 {" / ".join(SUBTITLE_LANGUAGES)}）')
     return text
 
 
@@ -99,9 +100,13 @@ def subtitle_locale(language: Any) -> str | None:
     return SUBTITLE_LOCALES.get(normalize_language(language))
 
 
+def srt_locale_for_language(language: Any) -> str:
+    return SRT_LOCALES[normalize_language(language)]
+
+
 def dialogue_font_path(language: Any) -> str:
     lang = normalize_language(language)
-    profile = fonts.cjk_profile_for_language(lang)
+    profile = fonts.dialogue_profile_for_language(lang)
     return fonts.font_path(profile)
 
 
@@ -236,19 +241,34 @@ def read_srt_file(path: Path, *, episode: str = '') -> list[Cue]:
     return parse_srt_bytes(raw, episode=episode, name=path.name)
 
 
+def _dialogue_text(text: str, lang: str, episode: str) -> str:
+    if fonts.dialogue_profile_for_language(lang) != 'default':
+        return text
+    visible = ''.join(ch for ch in text if ch == '\n' or (
+        unicodedata.category(ch) not in {'Cc', 'Cf'} and ch != '\ufe0f'))
+    symbols = {ch for ch in visible if unicodedata.category(ch) == 'So' or '🏻' <= ch <= '🏿'}
+    missing = set(fonts.missing_glyphs(fonts.font_path('default'), ''.join(symbols))) if symbols else set()
+    cleaned = ''.join(ch for ch in visible if ch not in missing)
+    if cleaned != text:
+        diag.event('dialogue.glyph_normalized', level='warning', episode=episode, language=lang,
+                   removed=len(text) - len(cleaned))
+    return cleaned
+
+
 def validate_cues_glyphs(cues: list[Cue], language: str, *, episode: str = '') -> None:
     """Fail fast if any cue contains glyphs missing from the bundled fonts."""
     lang = normalize_language(language)
-    if not cues or not uses_clean_source(lang):
+    if not cues:
         return
-    default_profile = fonts.cjk_profile_for_language(lang)
+    default_profile = fonts.dialogue_profile_for_language(lang)
     seen: set[str] = set()
     for cue in cues:
         if cue.text in seen:
             continue
         seen.add(cue.text)
         try:
-            fonts.font_for_text(cue.text, language=lang, default_profile=default_profile, strict=True)
+            text = _dialogue_text(cue.text, lang, episode)
+            fonts.font_for_text(text, language=lang, default_profile=default_profile, strict=True)
         except RuntimeError as exc:
             prefix = f'{episode} ' if episode else ''
             raise ValidationError(f'{prefix}字幕（{cue.start_ms}ms-{cue.end_ms}ms）{exc}') from exc
@@ -456,6 +476,7 @@ def render_dialogue_overlay_png(
     and fails closed with ValidationError if text still overflows the safe dialogue band.
     """
     lang = normalize_language(language)
+    text = _dialogue_text(text, lang, episode)
     scale_w = width / STYLE_SPEC['base_width']
     scale_h = height / STYLE_SPEC['base_height']
     scale = min(scale_w, scale_h)
@@ -476,7 +497,7 @@ def render_dialogue_overlay_png(
     font_file = fonts.font_for_text(
         text,
         language=lang,
-        default_profile=fonts.cjk_profile_for_language(lang),
+        default_profile=fonts.dialogue_profile_for_language(lang),
         strict=True,
     )
 
